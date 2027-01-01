@@ -14,7 +14,7 @@ use crate::def_ids::type_ids;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::{AllocId, AllocKind, OffsetKind, ValueSource, VmExecutor, VmValue};
+use crate::vm::state::{AllocId, ValueSource, VmExecutor, VmValue};
 use rustc_hash::FxHashSet;
 use rustc_middle::{
     mir::{Local, Operand, Rvalue, StatementKind},
@@ -243,21 +243,8 @@ impl PropertyChecker {
         // two), the check holds without a modulo query — Z3 cannot discharge
         // `% align_T == 0` for a symbolic divisor, but `align_n >= align` is a
         // linear inequality it *can* decide given the tracked bounds.
-        //
-        // For a field-offset pointer (`base + offset_of!(Container, field)`) the
-        // effective alignment is the *field's* own type alignment, not the
-        // container's.
-        let effective_align_n = if value
-            .provenance
-            .as_ref()
-            .is_some_and(|prov| matches!(prov.offset_kind, Some(OffsetKind::Field)))
-        {
-            mir_utils::pointee_ty(value.ty).map(|ty| vm_state.align_sym_read(ty))
-        } else {
-            value.facts.align_n.clone()
-        };
         let direct = || self.check_pointer_alignment(vm_state, &value, &align);
-        let Some(known_align) = effective_align_n else {
+        let Some(known_align) = &value.facts.align_n else {
             return direct();
         };
         if let (Some(known), Some(required)) =
@@ -298,27 +285,13 @@ impl PropertyChecker {
         value: &VmValue<'tcx>,
         align: &Int,
     ) -> CheckResult {
-        if let Some(prov) = &value.provenance
-            && let Some(aligned_ty) = vm_state.content(prov.alloc_id).element_facts.aligned_ty
-        {
-            let fa = vm_state.align_sym_read(aligned_ty);
-            if let (Some(fa_u64), Some(align_u64)) =
-                (fa.simplify().as_u64(), align.simplify().as_u64())
-                && fa_u64 >= align_u64
-            {
-                return CheckResult::ProvedByRule;
-            }
-        }
         if let Some(ref prov) = value.provenance {
             let alloc = vm_state.alloc(prov.alloc_id);
-            // Slice element alignments are powers of two. A symbolic
-            // lower bound on the base alignment suffices when the byte
-            // displacement is a multiple of the concrete requirement.
-            if matches!(alloc.kind, AllocKind::Slice { .. })
+            // Rust alignments are powers of two. Check the base guarantee and
+            // displacement separately to avoid symbolic division of addresses.
+            if !alloc.is_raw_storage()
                 && alloc.parent.is_none()
                 && alloc.align.simplify().as_u64().is_none()
-                && let Some(required) = align.simplify().as_u64()
-                && required.is_power_of_two()
                 && vm_state.path_implies(&(alloc.align.ge(align) & prov.offset.modulo(align).eq(0)))
             {
                 return CheckResult::ProvedByRule;
@@ -586,39 +559,20 @@ impl PropertyChecker {
             return CheckResult::ProvedByRule;
         }
 
-        // `Allocated(container.iter(), T, n)` for_each: every element pointer
-        // backs `>= n` `T` elements, so a pointer loaded from the container
-        // (whose provenance names the container allocation) satisfies
-        // `Allocated(cur, T, n)`.
-        if let Some((t, n)) = &vm_state.content(alloc_id).element_facts.allocated {
-            if Some(*t) == required_ty {
-                let count_ok = matches!((n.simplify().as_u64(), count.simplify().as_u64()),
-                    (Some(available), Some(requested)) if available >= requested);
-                if count_ok {
-                    return CheckResult::ProvedByRule;
-                }
-            }
-        }
-
         let alloc = vm_state.alloc(alloc_id);
         let single_element = count.simplify().as_u64() == Some(1);
-        if let (Some(alloc_elem_ty), Some(req_ty)) = (alloc.element_ty.as_ty(), required_ty) {
-            // `MaybeUninit<T>` is `#[repr(transparent)]` over a union, so it has
-            // exactly the size/alignment of `T`.  An allocation of
-            // `MaybeUninit<T>` is therefore a valid allocation of `T` (and vice
-            // versa).  This lets `assume_init_ref`/`assume_init_mut`
-            // (`&[MaybeUninit<T>]` → `&[T]`) and `assume_init_drop` discharge
-            // `Allocated(p, T, 1)` against the `MaybeUninit<T>` allocation whose
-            // symbolic size would otherwise be a distinct constant.
-            if single_element
-                && (maybe_uninit_inner(alloc_elem_ty) == Some(req_ty)
-                    || maybe_uninit_inner(req_ty) == Some(alloc_elem_ty))
-                && vm_state.has_bounded_object_span(alloc_id, &value, alloc_elem_ty)
-            {
+        // MaybeUninit<T> and T have equal layouts. Either the backing
+        // allocation or a typed pointer view can supply the recorded bound.
+        if single_element && let Some(req_ty) = required_ty {
+            let views = [alloc.element_ty.as_ty(), mir_utils::pointee_ty(value.ty)];
+            if views.into_iter().flatten().any(|ty| {
+                (maybe_uninit_inner(ty) == Some(req_ty) || maybe_uninit_inner(req_ty) == Some(ty))
+                    && vm_state.has_bounded_object_span(alloc_id, &value, ty)
+            }) {
                 return CheckResult::ProvedByRule;
             }
-            if single_element
-                && manual_drop
+            if manual_drop
+                && let Some(alloc_elem_ty) = alloc.element_ty.as_ty()
                 && super::util::smart_pointer_pointee(req_ty) == Some(alloc_elem_ty)
             {
                 let Some(size) = vm_state.size(alloc_id) else {
@@ -638,29 +592,7 @@ impl PropertyChecker {
             }
         }
 
-        // A live `&mut MaybeUninit<T>` (or `&MaybeUninit<T>`) reference points at
-        // a `MaybeUninit<T>` whose size/alignment equal `T`'s (`#[repr(transparent)]`
-        // over a union), so `Allocated(p, T, 1)` holds regardless of the provenance
-        // the VM recorded for an iterator-deref pointer (`array_try_from_fn_ext`).
-        if single_element && let Some(req_ty) = required_ty {
-            let val_pointee = mir_utils::pointee_ty(value.ty);
-            if val_pointee.is_some_and(|ty| {
-                (maybe_uninit_inner(ty) == Some(req_ty) || maybe_uninit_inner(req_ty) == Some(ty))
-                    && vm_state.has_bounded_object_span(alloc_id, &value, ty)
-            }) {
-                return CheckResult::ProvedByRule;
-            }
-        }
-
         let access = vm_state.access_bytes(&value, required_ty, count);
-
-        if let Some(size) = Self::field_size(vm_state, &value) {
-            let solver = Solver::new();
-            vm_state.assert_all(&solver);
-            let zero = vm_state.int(0);
-            let covered = Allocated::check_subrange(vm_state, &zero, &size, &zero, &access);
-            return crate::proof::query::check_negated(&solver, &covered.not());
-        }
 
         if let (Some(off), Some(size_val), Some(access_val)) = (
             value
@@ -842,7 +774,7 @@ impl PropertyChecker {
                 .or(Some(ty))
         });
 
-        if Self::ty_is_maybe_uninit(value.ty)
+        if crate::def_ids::strips_to_maybe_uninit(value.ty)
             && let Some(target) = property.target_place()
             && target.projections.is_empty()
             && let PlaceBase::Arg(index) = target.base
@@ -932,7 +864,7 @@ impl PropertyChecker {
                 .alloc(id)
                 .element_ty
                 .as_ty()
-                .is_some_and(Self::ty_is_maybe_uninit);
+                .is_some_and(crate::def_ids::strips_to_maybe_uninit);
             if backing_maybe_uninit
                 && let Some(prov) = &value.provenance
                 && Init::check_written_object(
@@ -1020,7 +952,7 @@ impl PropertyChecker {
             }
             return CheckResult::Failed;
         }
-        if Self::ty_is_maybe_uninit(value.ty) {
+        if crate::def_ids::strips_to_maybe_uninit(value.ty) {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         }
         CheckResult::Unknown(UnknownReason::Unimplemented)

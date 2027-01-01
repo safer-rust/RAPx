@@ -505,10 +505,19 @@ impl<'tcx> VmExecutor<'tcx> {
             PropertyKind::Allocated => {
                 if property.for_each().is_none() {
                     self.assert_allocated_fact(property);
+                } else if let Some(id) = self.for_each_target_alloc(property) {
+                    self.content_mut(id).element_facts.allocated =
+                        self.typed_memory_access(property);
                 }
-                self.record_for_each_allocated(property);
             }
             PropertyKind::Typed => {
+                if property.for_each().is_some() {
+                    if let Some(id) = self.for_each_target_alloc(property) {
+                        self.content_mut(id).element_facts.typed =
+                            self.typed_memory_access(property);
+                    }
+                    return;
+                }
                 // A range establishes a fact about its first element only when nonempty.
                 if !self.nonempty_contract_range(property) {
                     return;
@@ -519,19 +528,12 @@ impl<'tcx> VmExecutor<'tcx> {
                         .or_else(|| mir_utils::pointee_ty(val.ty))
                 {
                     if let Some(alloc_id) = val.provenance_alloc_id() {
-                        if property.for_each().is_none()
-                            && let Some(prov) = &val.provenance
-                        {
+                        if let Some(prov) = &val.provenance {
                             self.content_mut(alloc_id)
                                 .typed_facts
                                 .insert((prov.offset.clone(), expected_ty));
                         }
-                        if property.for_each().is_some() {
-                            self.content_mut(alloc_id).element_facts.target_ty = Some(expected_ty);
-                        }
-                        if property.for_each().is_none()
-                            && self.alloc(alloc_id).element_ty.as_ty().is_none()
-                        {
+                        if self.alloc(alloc_id).element_ty.as_ty().is_none() {
                             self.alloc_mut(alloc_id).element_ty = ElementTy::Typed(expected_ty);
                         }
                     }
@@ -1286,18 +1288,6 @@ impl<'tcx> VmExecutor<'tcx> {
         self.content_mut(alloc_id).element_facts.aligned_ty = Some(ty);
     }
 
-    /// Record the allocation capacity guaranteed for every pointer element.
-    fn record_for_each_allocated(&mut self, property: &Property<'tcx>) {
-        let Some((ty, count)) = self.typed_memory_access(property) else {
-            return;
-        };
-        let Some(alloc_id) = self.for_each_target_alloc(property) else {
-            return;
-        };
-        self.content_mut(alloc_id).element_facts.allocated = Some((ty, count));
-    }
-
-    /// Record trusted ownership for every pointer element in the contents.
     fn record_for_each_owning(&mut self, property: &Property<'tcx>) {
         let Some(alloc_id) = self.for_each_target_alloc(property) else {
             return;

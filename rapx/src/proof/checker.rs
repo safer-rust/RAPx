@@ -2,7 +2,7 @@
 //! Resolve contract operands, collect MIR and VM facts, and discharge symbolic
 //! formulas. Keep reusable decisions over those facts in `safety_tags::spec`.
 
-use crate::contract::{Property, PropertyArg, PropertyKind};
+use crate::contract::{Property, PropertyKind};
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::outcome::ExecutionStatus;
@@ -181,39 +181,6 @@ impl PropertyChecker {
         if self.is_invariant_of_received_reference(vm_state, property) {
             return CheckResult::ProvedByRule;
         }
-        if let Property::Atom(atom) = property
-            && property.for_each().is_some()
-        {
-            let Some(alloc_id) = self
-                .target_value(vm_state, query, property)
-                .and_then(|value| value.provenance_alloc_id())
-            else {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            };
-            if vm_state.content(alloc_id).indexed_elements_modified {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-            let facts = &vm_state.content(alloc_id).element_facts;
-            let expected_ty = property.args().get(1).and_then(|arg| match arg {
-                PropertyArg::Ty(ty) => Some(*ty),
-                _ => None,
-            });
-            let established = match atom.kind {
-                kind if kind.addr_predicate() == Some(AddressPredicate::ALIGNED) => {
-                    expected_ty.is_some() && facts.aligned_ty == expected_ty
-                }
-                PropertyKind::Allocated => facts
-                    .allocated
-                    .as_ref()
-                    .is_some_and(|(ty, _)| Some(*ty) == expected_ty),
-                PropertyKind::Typed => expected_ty.is_some() && facts.target_ty == expected_ty,
-                PropertyKind::Owning => facts.own_pointees,
-                _ => true,
-            };
-            if !established {
-                return CheckResult::Unknown(UnknownReason::Unimplemented);
-            }
-        }
         match property {
             Property::Or(_) => self.check_or(vm_state, query, property, cache),
             Property::And(_) => self.check_and(vm_state, query, property, cache),
@@ -255,6 +222,24 @@ impl PropertyChecker {
                 if incomplete && (query.callee.is_some() || !query.args.is_empty()) {
                     return CheckResult::Unknown(UnknownReason::IncompleteInline);
                 }
+                if property.for_each().is_some() {
+                    let Some(id) = target_alloc_id else {
+                        return CheckResult::Unknown(UnknownReason::Unimplemented);
+                    };
+                    let content = vm_state.content(id);
+                    if vm_state.allocation_is_dead(id) || content.indexed_elements_modified {
+                        return CheckResult::Unknown(UnknownReason::Unimplemented);
+                    }
+                    if let Some(proved) =
+                        self.check_element_facts(vm_state, query, property, &content.element_facts)
+                    {
+                        return if proved {
+                            CheckResult::ProvedByRule
+                        } else {
+                            CheckResult::Unknown(UnknownReason::Unimplemented)
+                        };
+                    }
+                }
                 let result = if let Some(predicate) = atom.kind.addr_predicate() {
                     self.check_address_predicate(vm_state, query, property, predicate)
                 } else {
@@ -271,6 +256,43 @@ impl PropertyChecker {
                 }
             }
         }
+    }
+
+    // These guarantees describe stored pointers. They cannot discharge
+    // scalar checks on the container address or its byte offsets.
+    fn check_element_facts<'tcx>(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        facts: &crate::vm::state::ElementPointerFacts<'tcx>,
+    ) -> Option<bool> {
+        let expected = property
+            .try_type_arg_at(1)
+            .map(|ty| vm.instantiate_callsite_ty(query, ty));
+        Some(match property.kind()? {
+            kind if kind.addr_predicate() == Some(AddressPredicate::ALIGNED) => {
+                expected.is_some() && facts.aligned_ty == expected
+            }
+            PropertyKind::Allocated | PropertyKind::Typed => {
+                let stored = if property.kind() == Some(PropertyKind::Allocated) {
+                    &facts.allocated
+                } else {
+                    &facts.typed
+                };
+                stored.as_ref().is_some_and(|(ty, available)| {
+                    Some(*ty) == expected
+                        && self
+                            .memory_access(vm, query, property)
+                            .and_then(|access| access.count)
+                            .is_some_and(|count| {
+                                vm.path_implies(&(count.ge(0) & count.le(available)))
+                            })
+                })
+            }
+            PropertyKind::Owning => facts.own_pointees,
+            _ => return None,
+        })
     }
 
     fn check_or<'tcx>(

@@ -4,7 +4,7 @@ use super::{
     heap::{Fields, Heap, NULL},
 };
 use crate::{
-    analysis::dataflow::mir_effects::global_box_deallocation,
+    analysis::dataflow::mir_effects::{global_box_deallocation, only_deallocates_box},
     compat::{FxHashMap, MirTerminatorExt as _},
     def_ids::{
         diagnostic_api,
@@ -151,6 +151,17 @@ pub(super) fn replay<'tcx>(
         bb = match &block.rapx_terminator().kind {
             TerminatorKind::Return => return heap.valid(shape).then_some(()),
             TerminatorKind::Goto { target, .. } => *target,
+            TerminatorKind::Drop { place, target, .. } => {
+                let Boxed(i) = locals.remove(&place.as_local()?)? else {
+                    return None;
+                };
+                let env = crate::compat::typing_env_post_analysis(tcx, body.source.def_id());
+                if !only_deallocates_box(tcx, env, place.ty(body, tcx).ty) {
+                    return None;
+                }
+                heap.release(i)?;
+                *target
+            }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let Test(b) = *locals.get(&discr.place()?.as_local()?)? else {
                     return None;

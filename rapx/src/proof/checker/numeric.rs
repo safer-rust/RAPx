@@ -251,8 +251,7 @@ impl PropertyChecker {
             _ => None,
         };
         let op = op?;
-        let end = self.extract_range_end(vm_state, op)?;
-        Some(end.z3_term.clone())
+        vm_state.exclusive_range_end(op.place()?.as_local()?)
     }
 
     pub(super) fn numeric_guard<'tcx>(

@@ -459,7 +459,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 let body = self.body_for(*def_id);
                 let terminator = &body.basic_blocks[*block].rapx_terminator();
                 if matches!(cleanup, CleanupPolicy::NormalOnly)
-                    && is_dead_cleanup(self.tcx, *def_id, terminator, *switch_succ)
+                    && is_dead_cleanup(self.tcx, body, terminator, *switch_succ)
                 {
                     return false;
                 }
@@ -712,6 +712,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 .insert(ty, align);
         }
 
+        self.assume_required_layouts();
         for (i, arg) in param_sources.iter().enumerate() {
             if let Some(v) = arg
                 .and_then(|local| self.frame_local_value(&saved.frame, local))
@@ -753,9 +754,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 CallArg::Symbol(text) => {
                     (Int::new_const(format!("const_{text}")), ValueSource::None)
-                }
-                CallArg::FieldOffset => {
-                    (Int::fresh_const("field_offset"), ValueSource::FieldOffset)
                 }
                 CallArg::Opaque => (Int::fresh_const("opaque_call_arg"), ValueSource::None),
             };

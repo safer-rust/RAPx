@@ -517,9 +517,6 @@ impl<'tcx> CallSiteIndex<'tcx> {
                     // Named constants and literals must bind the same bits in the inlined frame.
                     return CallArg::Literal(value);
                 }
-                if mir_utils::offset_of_container(self.tcx, &constant.const_).is_some() {
-                    return CallArg::FieldOffset;
-                }
                 CallArg::Symbol(format!("{:?}", constant.const_))
             })
             .collect();

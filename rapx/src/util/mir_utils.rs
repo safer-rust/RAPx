@@ -935,40 +935,6 @@ fn const_referent_bytes<'tcx>(
 
 // ── Type layout helpers ───────────────────────────────────────────
 
-/// If `constant` is a promoted `offset_of!(Container, field)` constant (an
-/// unevaluated `Const` whose body is a call to the `offset_of` intrinsic),
-/// return the container type.
-///
-/// Used by the verifier to recognise `byte_add(offset_of!(Container, ..))` and
-/// prove the resulting pointer stays within the container allocation.
-pub(crate) fn offset_of_container<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    constant: &rustc_middle::mir::Const<'tcx>,
-) -> Option<Ty<'tcx>> {
-    let rustc_middle::mir::Const::Unevaluated(uneval, _) = constant else {
-        return None;
-    };
-    // `mir_for_ctfe` only accepts const-like defs; unevaluated consts may also
-    // reference plain functions, so gate on the def kind first.
-    // `mir_for_ctfe` panics for cross-crate constants (e.g. `char::MAX` from
-    // `core`), since it only serves local, CTFE-able definitions. `offset_of!`
-    // always expands to a local `AnonConst`, so rejecting external defs loses
-    // nothing but avoids the ICE.
-    if !ctfe_mir_available(tcx, uneval.def) {
-        return None;
-    }
-    let body = tcx.mir_for_ctfe(uneval.def);
-    for bb in body.basic_blocks.iter() {
-        let term = &bb.rapx_terminator();
-        if let TerminatorKind::Call { func, .. } = &term.kind
-            && let Some(ty) = offset_of_ty_from_func(tcx, func)
-        {
-            return Some(ty);
-        }
-    }
-    None
-}
-
 /// Whether `mir_for_ctfe` can query this locally available const-like definition.
 pub(crate) fn ctfe_mir_available(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
     is_const_def_kind(tcx, def_id) && def_id.is_local() && tcx.is_mir_available(def_id)
@@ -1000,19 +966,6 @@ pub(crate) fn fn_def_first_type_arg<'tcx>(func: &Operand<'tcx>) -> Option<Ty<'tc
             _ => None,
         }
     })
-}
-
-fn offset_of_ty_from_func<'tcx>(tcx: TyCtxt<'tcx>, func: &Operand<'tcx>) -> Option<Ty<'tcx>> {
-    let Operand::Constant(c) = func else {
-        return None;
-    };
-    let TyKind::FnDef(def_id, _) = c.const_.ty().kind_ref() else {
-        return None;
-    };
-    if !lang_api::matches(tcx, *def_id, LangItem::OffsetOf) {
-        return None;
-    }
-    fn_def_first_type_arg(func)
 }
 
 pub fn type_layout<'tcx>(tcx: TyCtxt<'tcx>, caller: DefId, ty: Ty<'tcx>) -> Option<(u64, u64)> {

@@ -50,9 +50,7 @@ impl<'tcx> VmExecutor<'tcx> {
         let elem_of = |p: &Provenance| -> Option<Int> {
             match &p.offset_kind {
                 Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
-                Some(OffsetKind::Field) | None if p.offset.simplify().as_u64() == Some(0) => {
-                    Some(self.int(0))
-                }
+                None if p.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
                 _ => None,
             }
         };
@@ -108,9 +106,7 @@ impl<'tcx> VmExecutor<'tcx> {
         }
         let element = |prov: &Provenance| match &prov.offset_kind {
             Some(OffsetKind::Element { index, .. }) => Some(index.clone()),
-            None | Some(OffsetKind::Field) if prov.offset.simplify().as_u64() == Some(0) => {
-                Some(self.int(0))
-            }
+            None if prov.offset.simplify().as_u64() == Some(0) => Some(self.int(0)),
             _ => None,
         };
         let stride = match (&lp.offset_kind, &rp.offset_kind) {
@@ -118,14 +114,10 @@ impl<'tcx> VmExecutor<'tcx> {
                 Some(OffsetKind::Element { stride: left, .. }),
                 Some(OffsetKind::Element { stride: right, .. }),
             ) if left.simplify() == right.simplify() => Some(left.clone()),
-            (Some(OffsetKind::Element { stride, .. }), None | Some(OffsetKind::Field))
-                if element(rp).is_some() =>
-            {
+            (Some(OffsetKind::Element { stride, .. }), None) if element(rp).is_some() => {
                 Some(stride.clone())
             }
-            (None | Some(OffsetKind::Field), Some(OffsetKind::Element { stride, .. }))
-                if element(lp).is_some() =>
-            {
+            (None, Some(OffsetKind::Element { stride, .. })) if element(lp).is_some() => {
                 Some(stride.clone())
             }
             _ => None,
@@ -261,7 +253,7 @@ impl<'tcx> VmExecutor<'tcx> {
             ty: payload_ty,
             provenance: enum_value.provenance.clone(),
             facts,
-            source: enum_value.source.field_offset_only(),
+            source: ValueSource::None,
         })
     }
 
@@ -479,11 +471,6 @@ impl<'tcx> VmExecutor<'tcx> {
         } else {
             safety_tags::formula::element_address(self, &base.z3_term, &offset_term, &stride_term)
         };
-        let is_field_offset = matches!(offset.source, ValueSource::FieldOffset)
-            && base
-                .provenance
-                .as_ref()
-                .is_some_and(|p| p.offset.as_u64() == Some(0));
         let element_offset = if stride == Some(1) {
             None
         } else {
@@ -510,9 +497,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 None => None,
             }
         };
-        let offset_kind = if is_field_offset {
-            Some(OffsetKind::Field)
-        } else if let Some(e) = element_offset {
+        let offset_kind = if let Some(e) = element_offset {
             Some(OffsetKind::Element {
                 index: e,
                 stride: stride_term.clone(),

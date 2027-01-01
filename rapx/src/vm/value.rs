@@ -13,16 +13,9 @@ use crate::util::def_use::PlaceKey;
 
 /// The structure of a pointer's byte offset, when it has one.
 ///
-/// Each variant lets the verifier use a cheaper, more precise proof: `Field`
-/// carries the "field in-bounds" guarantee (`offset + size_of(field) <=
-/// size_of(container)`, e.g. `Option::as_slice`), and `Element(k)` tracks the
-/// element index so `InBound` checks `k + count <= slice_len` linearly instead
-/// of the non-linear byte form `(k+count)·S <= len·S` (undecidable in Z3 NIA
-/// for a generic `S`).
+/// Element indices allow bounds checks to avoid nonlinear byte arithmetic.
 #[derive(Clone, Debug)]
 pub(crate) enum OffsetKind {
-    /// Compile-time field offset (`offset_of!`), including a first field at 0.
-    Field,
     /// Element index and byte stride; byte offset is `index · stride`.
     Element { index: Int, stride: Int },
     /// A byte-strided or otherwise unclassifiable offset (`byte_add`).
@@ -271,8 +264,6 @@ pub(crate) enum ValueSource {
     SliceLen(Int),
     /// Address derived from an extern static whose linked definition is unavailable.
     ExternalStatic(DefId),
-    /// A compile-time `offset_of!` field offset.
-    FieldOffset,
     /// Original pointer relation for address checks; integer arithmetic grants no provenance.
     ExposedAddress {
         address: Int,
@@ -324,15 +315,6 @@ impl ValueSource {
             ValueSource::Comparison { lhs, rhs, op, .. } => Some((lhs, rhs, *op)),
             ValueSource::BinaryOp { lhs, rhs, op } => Some((lhs, rhs, *op)),
             _ => None,
-        }
-    }
-
-    /// Just the field-offset part of this source: `FieldOffset` if it is one,
-    /// otherwise `None`.
-    pub(crate) fn field_offset_only(&self) -> ValueSource {
-        match self {
-            ValueSource::FieldOffset => ValueSource::FieldOffset,
-            _ => ValueSource::None,
         }
     }
 }

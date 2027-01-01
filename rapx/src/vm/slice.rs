@@ -592,6 +592,17 @@ impl<'tcx> VmExecutor<'tcx> {
         self.slice_selection_with(ty, term, |i| self.index_field(local, path, i))
     }
 
+    /// Numeric range contracts compare the half-open end, including for
+    /// inclusive syntax. An element index retains its original comparison.
+    pub(crate) fn exclusive_range_end(&self, local: Local) -> Option<Int> {
+        let ty = self.frame_body().local_decls[local].ty;
+        let kind = self.slice_index_kind(ty)?;
+        if kind == SliceIndexKind::Element {
+            return None;
+        }
+        slice::stored_bounds(self, kind, |i| self.index_field(local, &[], i))?.1
+    }
+
     /// Stored index endpoints for disjointness checks, with an open end
     /// represented by `None`.
     fn slice_index_range_at(

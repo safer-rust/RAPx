@@ -11,7 +11,10 @@ use rustc_middle::{
         START_BLOCK, Statement, StatementKind, Terminator, TerminatorKind, UnOp, UnwindAction,
         visit::Visitor,
     },
-    ty::{EarlyBinder, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypingEnv},
+    ty::{
+        EarlyBinder, Instance, InstanceKind, ShimKind, Ty, TyCtxt, TyKind, TypeFlags,
+        TypeVisitableExt, TypingEnv,
+    },
 };
 
 use crate::{
@@ -1120,13 +1123,57 @@ pub(crate) fn moves_from_indirect_place(body: &Body<'_>) -> bool {
     visitor.0
 }
 
-/// Whether `successor` is the cleanup block of a call that cannot unwind.
+pub(crate) fn may_need_drop<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, ty: Ty<'tcx>) -> bool {
+    needs_drop(tcx, typing_env_post_analysis(tcx, def_id), ty)
+}
+
+fn needs_drop<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> bool {
+    // Generic consts and placeholders can make rustc's `needs_drop` query fail.
+    ty.has_type_flags(TypeFlags::HAS_CT_PARAM)
+        || ty.has_non_region_placeholders()
+        || ty.has_escaping_bound_vars()
+        || ty.needs_drop(tcx, env)
+}
+
+/// A direct Box drop is only a deallocation when no payload glue runs
+/// and the allocator cannot invoke user code.
+pub(crate) fn only_deallocates_box<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: TypingEnv<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    matches!(ty.kind(), TyKind::Adt(adt, args)
+        if type_ids::is_std_box(adt.did())
+            && type_ids::is_global_allocator(tcx, args.type_at(1))
+            && !needs_drop(tcx, env, args.type_at(0))
+            && other_api::uses_default_global_allocator(tcx))
+}
+
+fn drop_cannot_unwind<'tcx>(tcx: TyCtxt<'tcx>, env: TypingEnv<'tcx>, ty: Ty<'tcx>) -> bool {
+    !needs_drop(tcx, env, ty) || only_deallocates_box(tcx, env, ty)
+}
+
+/// Whether `successor` is a cleanup block that cannot be reached.
 pub(crate) fn is_dead_cleanup<'tcx>(
     tcx: TyCtxt<'tcx>,
-    caller: DefId,
+    body: &Body<'tcx>,
     terminator: &Terminator<'tcx>,
     successor: Option<BasicBlock>,
 ) -> bool {
+    let caller = body.source.def_id();
+    if let TerminatorKind::Drop {
+        place,
+        unwind: UnwindAction::Cleanup(target),
+        ..
+    } = &terminator.kind
+    {
+        return successor == Some(*target)
+            && drop_cannot_unwind(
+                tcx,
+                typing_env_post_analysis(tcx, caller),
+                place.ty(body, tcx).ty,
+            );
+    }
     matches!(
         &terminator.kind,
         TerminatorKind::Call { func, unwind: UnwindAction::Cleanup(target), .. }
@@ -1178,7 +1225,7 @@ fn never_unwinds<'tcx>(
                 | TerminatorKind::UnwindTerminate(_) => true,
                 TerminatorKind::Assert { unwind, .. } => aborts(unwind),
                 TerminatorKind::Drop { place, unwind, .. } => {
-                    aborts(unwind) || !place.ty(&body.local_decls, tcx).ty.needs_drop(tcx, env)
+                    aborts(unwind) || drop_cannot_unwind(tcx, env, place.ty(&body, tcx).ty)
                 }
                 TerminatorKind::Call { func, unwind, .. } => {
                     aborts(unwind) || never_unwinds(tcx, env, func, stack)

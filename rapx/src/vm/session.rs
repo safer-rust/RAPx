@@ -87,7 +87,7 @@ impl<'tcx> VmSession<'tcx> {
         for &def_id in &self.mutable_statics {
             state.materialize_mutable_static(def_id);
         }
-        state.assume_required_const_alignments();
+        state.assume_required_layouts();
         for property in entry_facts {
             if !state.execution_status().can_continue() {
                 break;

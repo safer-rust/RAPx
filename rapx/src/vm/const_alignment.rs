@@ -1,4 +1,4 @@
-//! Layout facts from assertions rustc requires to pass at compile time.
+//! Layout facts from constants evaluated at compile time.
 
 use crate::compat::MirTerminatorExt as _;
 #[cfg(not(rapx_ty_kind_ref))]
@@ -13,7 +13,7 @@ use rustc_middle::{
 use super::VmExecutor;
 
 impl<'tcx> VmExecutor<'tcx> {
-    pub(super) fn assume_required_const_alignments(&mut self) {
+    pub(super) fn assume_required_layouts(&mut self) {
         let Some(required) = &self.frame_body().required_consts else {
             return;
         };
@@ -25,12 +25,36 @@ impl<'tcx> VmExecutor<'tcx> {
                 continue;
             }
             let body = self.tcx.mir_for_ctfe(constant.def);
-            if let Some((lhs, rhs)) = required_alignment(self.tcx, body) {
-                let instantiate = |ty| {
-                    EarlyBinder::bind(self.tcx, ty)
-                        .instantiate(self.tcx, constant.args)
-                        .skip_norm_wip()
-                };
+            let instantiate = |ty| {
+                EarlyBinder::bind(self.tcx, ty)
+                    .instantiate(self.tcx, constant.args)
+                    .skip_norm_wip()
+            };
+            if let Some((container, variant, field)) = field_offset(self.tcx, body) {
+                let container = instantiate(container);
+                if let Some(ty) = mir_utils::part_ty(self.tcx, container, variant, field)
+                    && container.is_sized(
+                        self.tcx,
+                        crate::compat::typing_env_post_analysis(self.tcx, self.current_def_id()),
+                    )
+                    && mir_utils::eval_const_bits(self.tcx, self.current_def_id(), operand.const_)
+                        .is_none()
+                {
+                    let offset = self
+                        .value_of_operand(&Operand::Constant(Box::new(operand.clone())))
+                        .z3_term;
+                    let size = self.size_sym(container);
+                    let width = self.size_sym(ty);
+                    self.push_path_constraint(offset.ge(0));
+                    self.push_path_constraint((&offset + width).le(size));
+                    if !matches!(container.kind(), TyKind::Adt(def, _) if def.repr().packed()) {
+                        let align = self.align_sym(ty);
+                        let base_align = self.align_sym(container);
+                        self.push_path_constraint(base_align.ge(&align));
+                        self.push_path_constraint(offset.modulo(&align).eq(0));
+                    }
+                }
+            } else if let Some((lhs, rhs)) = required_alignment(self.tcx, body) {
                 let [lhs, rhs] = [instantiate(lhs), instantiate(rhs)];
                 if [lhs, rhs].iter().any(|&ty| {
                     !matches!(ty.kind_ref(), TyKind::Param(_))
@@ -44,6 +68,51 @@ impl<'tcx> VmExecutor<'tcx> {
             }
         }
     }
+}
+
+/// Only a direct return of the intrinsic denotes the field offset itself.
+fn field_offset<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+) -> Option<(Ty<'tcx>, rustc_abi::VariantIdx, rustc_abi::FieldIdx)> {
+    let entry = &body.basic_blocks[rustc_middle::mir::START_BLOCK];
+    let TerminatorKind::Call {
+        func,
+        args,
+        destination,
+        target: Some(next),
+        ..
+    } = &entry.rapx_terminator().kind
+    else {
+        return None;
+    };
+    let exit = &body.basic_blocks[*next];
+    if destination.as_local() != Some(rustc_middle::mir::RETURN_PLACE)
+        || !matches!(exit.rapx_terminator().kind, TerminatorKind::Return)
+        || !exit.statements.iter().all(|s| is_bookkeeping(&s.kind))
+        || !lang_api::matches(tcx, func.const_fn_def()?.0, lang_api::LangItem::OffsetOf)
+    {
+        return None;
+    }
+    let [variant, field] = args.as_ref() else {
+        return None;
+    };
+    let index = |op: &Operand<'tcx>| {
+        let Operand::Constant(c) = op else {
+            return None;
+        };
+        usize::try_from(mir_utils::eval_const_bits(
+            tcx,
+            body.source.def_id(),
+            c.const_,
+        )?)
+        .ok()
+    };
+    Some((
+        mir_utils::fn_def_first_type_arg(func)?,
+        rustc_abi::VariantIdx::from_usize(index(&variant.node)?),
+        rustc_abi::FieldIdx::from_usize(index(&field.node)?),
+    ))
 }
 
 fn required_alignment<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {

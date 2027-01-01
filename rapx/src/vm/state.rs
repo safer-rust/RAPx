@@ -109,8 +109,8 @@ impl<'tcx> From<Option<Ty<'tcx>>> for ElementTy<'tcx> {
 /// Properties shared by every pointer element in the stored contents.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ElementPointerFacts<'tcx> {
-    /// Every element pointer points at a valid value of this type.
-    pub target_ty: Option<Ty<'tcx>>,
+    /// Every element pointer points at this many valid values.
+    pub typed: Option<(Ty<'tcx>, Int)>,
     /// Every element pointer is aligned for this type.
     pub aligned_ty: Option<Ty<'tcx>>,
     /// Every element pointer backs at least this many values of the given type.

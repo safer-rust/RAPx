@@ -806,7 +806,7 @@ pub(crate) fn eval_cast<'tcx>(
             {
                 src_val.source.clone()
             }
-            _ => src_val.source.field_offset_only(),
+            _ => ValueSource::None,
         },
     }
 }

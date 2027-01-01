@@ -191,7 +191,7 @@ impl PropertyChecker {
                     TyKind::RawPtr(inner, _) => Some(*inner),
                     _ => None,
                 },
-                element_target: content.element_facts.target_ty,
+                element_target: None,
             })
         };
         let fields = |ty: Ty<'tcx>| {
@@ -243,7 +243,7 @@ impl PropertyChecker {
                 TyKind::Slice(e) | TyKind::Array(e, _) => Some(*e),
                 _ => None,
             },
-            accepts_uninit: Self::ty_is_maybe_uninit(expected_ty),
+            accepts_uninit: crate::def_ids::strips_to_maybe_uninit(expected_ty),
             initialized: value.facts.init,
             for_each: property.for_each().is_some(),
             allocated: allocation.is_some(),
@@ -285,10 +285,6 @@ impl PropertyChecker {
                     .zip(vm_state.known_size_of_ty(expected_ty))
             },
         }))
-    }
-
-    pub(super) fn ty_is_maybe_uninit(ty: Ty<'_>) -> bool {
-        crate::def_ids::strips_to_maybe_uninit(ty)
     }
 
     pub(super) fn check_uninit<'tcx>(

@@ -12,11 +12,12 @@ use rustc_middle::{
         AggregateKind, BasicBlock, BinOp, Body, BorrowKind, Local, Operand, Place, ProjectionElem,
         Rvalue, StatementKind, TerminatorKind,
     },
-    ty::{Ty, TyCtxt, TyKind},
+    ty::{Ty, TyCtxt},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
+    Constructed,
     Boxed,
     Leaked,
     Fresh,
@@ -52,10 +53,6 @@ pub(in crate::proof) fn only_inserts<'tcx>(
 ) -> Option<()> {
     if body.arg_count != 2
         || body.local_decls[Local::from_usize(1)].ty.peel_refs() != owner
-        || !matches!(
-            body.local_decls[Local::from_usize(2)].ty.kind(),
-            TyKind::Param(_)
-        )
         || !body.return_ty().is_unit()
     {
         return None;
@@ -87,10 +84,7 @@ pub(in crate::proof) fn only_inserts<'tcx>(
             // The null constructor before Box::new has an unwind edge
             // that drops the payload before the node is allocated.
             TerminatorKind::Drop { place, .. }
-                if raw
-                    && data.is_cleanup
-                    && place.as_local().is_some()
-                    && matches!(body.local_decls[place.local].ty.kind(), TyKind::Param(_)) => {}
+                if raw && data.is_cleanup && place.as_local() == body.args_iter().nth(1) => {}
             _ => return None,
         }
     }
@@ -110,9 +104,12 @@ pub(in crate::proof) fn append_effect<'tcx>(
     use Origin::*;
     let tcx = graph.tcx();
     let body = graph.cfg.body();
-    let root = Local::from_usize(1);
+    let mut args = body.args_iter();
+    let root = args.next()?;
     let mut locals = FxHashMap::default();
-    locals.insert(Local::from_usize(2), Other);
+    // Payloads can be concrete or generic. Only an aggregate whose links
+    // were checked below can serve as a new node.
+    locals.insert(args.next()?, Other);
     let mut tested = None;
     let mut present = None;
     let mut count = None;
@@ -254,7 +251,7 @@ pub(in crate::proof) fn append_effect<'tcx>(
                                 _ => return None,
                             }
                         }
-                        Other
+                        Constructed
                     } else {
                         return None;
                     }
@@ -352,7 +349,7 @@ pub(in crate::proof) fn append_effect<'tcx>(
                     {
                         Link
                     }
-                    Other
+                    Constructed
                         if !allocated
                             && other_api::box_method(tcx, callee)
                                 == Some(other_api::BoxMethod::New)

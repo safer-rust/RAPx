@@ -132,7 +132,7 @@ impl PropertyChecker {
         };
         CheckResult::from_evidence(Owning::check(
             vm_state.allocation_is_dead(alloc_id),
-            || vm_state.content(alloc_id).element_facts.own_pointees,
+            || false,
             || Self::ownership_evidence(vm_state, query, property, &value, alloc_id),
         ))
     }

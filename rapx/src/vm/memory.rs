@@ -3526,8 +3526,6 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
                 let int_val =
                     mir_utils::eval_const_bits(self.tcx, self.current_def_id(), constant.const_);
-                let field_offset = int_val.is_none()
-                    && mir_utils::offset_of_container(self.tcx, &constant.const_).is_some();
                 let enum_variant = mir_utils::const_destructure(self.tcx, &constant.const_)
                     .and_then(|(variant, _)| variant)
                     .or_else(|| {
@@ -3565,8 +3563,6 @@ impl<'tcx> VmExecutor<'tcx> {
                     facts,
                     source: if let Some(term) = enum_discriminant {
                         ValueSource::KnownDiscriminant(term)
-                    } else if field_offset {
-                        ValueSource::FieldOffset
                     } else {
                         ValueSource::None
                     },

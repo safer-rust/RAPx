@@ -12,13 +12,10 @@ use crate::contract::{
 use crate::def_ids::type_ids;
 use crate::proof::cache::PropertyCache;
 use crate::proof::result::{CheckResult, UnknownReason};
-use crate::util::{def_use::PlaceKey, mir_utils};
+use crate::util::def_use::PlaceKey;
 use crate::vm::query_context::QueryContext;
-use crate::vm::state::{AllocId, OffsetKind, VmExecutor, VmValue};
-use rustc_middle::{
-    mir::{Operand, Rvalue, StatementKind},
-    ty::{Ty, TyKind},
-};
+use crate::vm::state::{AllocId, VmExecutor, VmValue};
+use rustc_middle::ty::{Ty, TyKind};
 use z3::{
     SatResult, Solver,
     ast::{Bool, Int},
@@ -167,22 +164,6 @@ impl PropertyChecker {
                         && get_type_invariants_from_json(tcx, ty, place.base).contains(&invariant)
                 })
         })
-    }
-
-    /// A field is contained in its enclosing layout even when the container
-    /// size is unknown. Check the access against the field's own extent.
-    pub(super) fn field_size<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> Option<Int> {
-        if !matches!(
-            value.provenance.as_ref()?.offset_kind,
-            Some(OffsetKind::Field)
-        ) {
-            return None;
-        }
-        Some(
-            mir_utils::pointee_ty(value.ty)
-                .map(|ty| vm.size_sym_read(ty))
-                .unwrap_or_else(|| vm.int(1)),
-        )
     }
 
     /// Both Allocated and InBound use the same layout case split. The caller
@@ -348,38 +329,6 @@ impl PropertyChecker {
         expr: &ContractExpr<'tcx>,
     ) -> Option<Int> {
         vm_state.eval_contract_tree(expr, query)
-    }
-
-    pub(super) fn trace_value<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        op: &Operand<'tcx>,
-    ) -> VmValue<'tcx> {
-        let place = match op {
-            Operand::Copy(p) | Operand::Move(p) => p,
-            _ => return vm_state.value_of_operand(op),
-        };
-        if !place.projection.is_empty() {
-            return vm_state.value_of_operand(op);
-        }
-        let local = place.local;
-        if local.as_usize() <= vm_state.frame_body().arg_count {
-            return vm_state.value_of_operand(op);
-        }
-        for block in vm_state.frame_body().basic_blocks.iter() {
-            for stmt in &block.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if dest.local == local
-                        && dest.projection.is_empty()
-                        && let Rvalue::Use(src_op, ..) = rvalue
-                    {
-                        return self.trace_value(vm_state, src_op);
-                    }
-                }
-            }
-        }
-        vm_state.value_of_operand(op)
     }
 }
 

@@ -696,9 +696,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 index,
                 stride: ptr_stride,
             }) if ptr_stride == stride => index.clone(),
-            None | Some(OffsetKind::Field) if ptr_prov.offset.simplify().as_u64() == Some(0) => {
-                self.int(0)
-            }
+            None if ptr_prov.offset.simplify().as_u64() == Some(0) => self.int(0),
             _ => return None,
         };
         let bytes = (limit - &start) * stride;

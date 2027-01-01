@@ -17,7 +17,6 @@ pub enum CallArg {
     Field { local: usize, fields: Vec<usize> },
     Literal(u128),
     Symbol(String),
-    FieldOffset,
     Opaque,
 }
 

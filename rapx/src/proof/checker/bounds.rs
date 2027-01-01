@@ -9,16 +9,13 @@ use crate::compat::TyKindRef as _;
 use crate::contract::MirBase as _;
 use crate::contract::type_invariants::{HeldReference, held_references, must_not_overlap};
 use crate::contract::{ContractExpr, ContractKind, PlaceBase, Property, PropertyArg, PropertyKind};
-use crate::def_ids::type_ids;
+
 use crate::proof::alias::references_overlap;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::{def_use::PlaceKey, mir_utils};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
-use rustc_middle::{
-    mir::{Operand, Rvalue, StatementKind},
-    ty::TyKind,
-};
+use rustc_middle::{mir::Operand, ty::TyKind};
 use safety_tags::formula::MemoryLogic;
 use safety_tags::spec::{InBound, InBoundArgs, NonOverlap, NonOverlapArgs, SliceResult};
 use z3::{
@@ -205,13 +202,6 @@ impl PropertyChecker {
                     callee,
                 )
             }) == Some(crate::analysis::dataflow::pointer_offset::PointerOffsetDirection::Backward);
-        // `byte_add(offset_of!(Container, field))` always keeps the pointer
-        // within the container allocation, because the byte offset of a field
-        // never exceeds `size_of::<Container>()`.  This covers patterns such
-        // as `Option::as_slice`.  `byte_sub` moves the other way, out of it.
-        if !pointer_sub && self.count_is_offset_of(vm_state, query, property, &value) {
-            return CheckResult::ProvedByRule;
-        }
         let Some(count_term) = count else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -279,14 +269,6 @@ impl PropertyChecker {
             return crate::proof::query::check_negated(&solver, &valid.not());
         }
 
-        if let Some(size) = Self::field_size(vm_state, &value) {
-            vm_state.assert_query_constraints(&solver);
-            // The pointer addresses the start of its field.
-            let start = vm_state.int(0);
-            let valid = Self::walk_in_bound(vm_state, &start, &size, &start, &access, pointer_sub);
-            return crate::proof::query::check_negated(&solver, &valid.not());
-        }
-
         let valid = vm_state.allocation(&value).and_then(|allocation| {
             Some(Self::walk_in_bound(
                 vm_state,
@@ -334,44 +316,6 @@ impl PropertyChecker {
             & InBound::check_between(vm_state, base, end, pointer, &reversed, !backward)
     }
 
-    pub(super) fn count_is_offset_of<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        query: &QueryContext<'tcx>,
-        property: &Property<'tcx>,
-        value: &VmValue<'tcx>,
-    ) -> bool {
-        let Some(count_arg) = property.args().get(2) else {
-            return false;
-        };
-        let Some(ContractExpr::Place(cp)) = count_arg.expr() else {
-            return false;
-        };
-        let PlaceBase::Arg(n) = cp.base else {
-            return false;
-        };
-        let Some(operand) = query.args.get(n) else {
-            return false;
-        };
-        let Operand::Constant(c) = operand else {
-            return false;
-        };
-        let Some(container) = mir_utils::offset_of_container(vm_state.tcx, &c.const_) else {
-            return false;
-        };
-        // The pointer must be the base of its allocation (offset 0), otherwise
-        // adding the field offset could overflow the container end.
-        let at_base = value
-            .provenance
-            .as_ref()
-            .is_some_and(|p| p.offset.as_u64() == Some(0));
-        if !at_base {
-            return false;
-        }
-        // The allocation must be the same container the offset was computed on.
-        mir_utils::pointee_ty(value.ty).is_some_and(|pointee| pointee == container)
-    }
-
     fn check_in_bound_slice<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -411,97 +355,16 @@ impl PropertyChecker {
             size.div(&elem_sz)
         });
 
-        let selection = if VmExecutor::index_depends_on_len(index_val.ty) {
-            index_op
-                .place()
-                .and_then(|p| p.as_local())
-                .and_then(|local| {
-                    vm_state.slice_selection_at(index_val.ty, &index_val.z3_term, local, &[], &len)
-                })
+        let selection = if let Some(local) = index_op.place().and_then(|p| p.as_local()) {
+            vm_state.slice_selection_at(index_val.ty, &index_val.z3_term, local, &[], &len)
         } else {
-            vm_state.slice_selection_with(index_val.ty, &index_val.z3_term, |i| {
-                self.extract_range_field(vm_state, index_op, i)
-                    .map(|v| v.z3_term)
-            })
+            vm_state.slice_selection_with(index_val.ty, &index_val.z3_term, |_| None)
         };
         let Some(selection) = selection else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let valid = InBound::check_slice(vm_state, &selection, &len);
         crate::proof::query::check_negated(solver, &valid.not())
-    }
-
-    pub(super) fn extract_range_end<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        op: &Operand<'tcx>,
-    ) -> Option<VmValue<'tcx>> {
-        let place = match op {
-            Operand::Copy(p) | Operand::Move(p) => p,
-            _ => return None,
-        };
-        if !place.projection.is_empty() {
-            return None;
-        }
-        let range_local = place.local;
-        let ty = vm_state.frame_body().local_decls[range_local].ty;
-        let adt_def = match ty.kind_ref() {
-            TyKind::Adt(adt_def, _) => *adt_def,
-            _ => return None,
-        };
-        // The `end` field index depends on the range kind: `Range`/`RangeInclusive`
-        // store `(start, end)` (end at field 1), while `RangeTo` stores just `end`
-        // (field 0). `RangeFrom`/`RangeFull`/`RangeToInclusive` have no usable end
-        // field here and fall back to the single-index path.
-        let end_idx = match mir_utils::range_kind(vm_state.tcx, adt_def.did()) {
-            mir_utils::RangeKind::RangeTo => Some(rustc_abi::FieldIdx::from_usize(0)),
-            mir_utils::RangeKind::Range | mir_utils::RangeKind::RangeInclusive => {
-                Some(rustc_abi::FieldIdx::from_usize(1))
-            }
-            mir_utils::RangeKind::Other => {
-                // `core::ops::IndexRange` is a private `{ start, end }` struct
-                // (no lang item); its `end` lives at field 1 like `Range`.
-                if type_ids::is_index_range(adt_def.did()) {
-                    Some(rustc_abi::FieldIdx::from_usize(1))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        self.extract_range_field(vm_state, op, end_idx?.as_usize())
-    }
-
-    fn extract_range_field<'tcx>(
-        &self,
-        vm_state: &VmExecutor<'tcx>,
-        op: &Operand<'tcx>,
-        field_idx: usize,
-    ) -> Option<VmValue<'tcx>> {
-        let place = match op {
-            Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => p,
-            _ => return None,
-        };
-        let range_local = place.local;
-        if let Some(value) = vm_state.field_value(range_local, &[field_idx]) {
-            return Some(value.clone());
-        }
-        for block in vm_state.frame_body().basic_blocks.iter() {
-            for stmt in &block.statements {
-                if let StatementKind::Assign(assign) = &stmt.kind {
-                    let (dest, rvalue) = &**assign;
-                    if dest.local == range_local
-                        && dest.projection.is_empty()
-                        && let Rvalue::Aggregate(_kind, operands) = rvalue
-                        && let Some(field_op) =
-                            operands.get(rustc_abi::FieldIdx::from_usize(field_idx))
-                    {
-                        return Some(self.trace_value(vm_state, field_op));
-                    }
-                }
-            }
-        }
-        None
     }
 
     pub(super) fn check_non_overlap<'tcx>(

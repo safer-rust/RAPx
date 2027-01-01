@@ -326,7 +326,7 @@ impl<'tcx> VmExecutor<'tcx> {
                             ty: base_value.ty,
                             provenance: base_value.provenance.clone(),
                             facts: base_value.facts.clone(),
-                            source: base_value.source.field_offset_only(),
+                            source: super::state::ValueSource::None,
                         });
                     }
                     return None;
@@ -389,7 +389,7 @@ impl<'tcx> VmExecutor<'tcx> {
             ty: field_ty,
             provenance: base_value.provenance.clone(),
             facts: base_value.facts.clone(),
-            source: base_value.source.field_offset_only(),
+            source: super::state::ValueSource::None,
         })
     }
 

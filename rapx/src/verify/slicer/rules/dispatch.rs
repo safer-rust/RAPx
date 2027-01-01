@@ -148,9 +148,9 @@ pub(super) fn apply_statement(ctx: &mut StatementContext<'_, '_>) {
 
 pub(super) fn apply_terminator(ctx: &mut TerminatorContext<'_, '_>) {
     let name = match &ctx.terminator.kind {
-        // The VM drops this path at the call.
-        TerminatorKind::Call { .. }
-            if is_dead_cleanup(ctx.slicer.tcx, ctx.def_id, ctx.terminator, ctx.successor) =>
+        // The VM drops this path at the terminator.
+        TerminatorKind::Call { .. } | TerminatorKind::Drop { .. }
+            if is_dead_cleanup(ctx.slicer.tcx, ctx.body, ctx.terminator, ctx.successor) =>
         {
             ctx.items.push(RelevantItem::Terminator {
                 global_block: None,
