@@ -18,10 +18,10 @@ use rustc_middle::{
 
 use crate::analysis::dataflow::{escape, liveness, pointer_copy};
 use crate::vm::{VmExecutor, query_context::QueryContext, state::VmValue};
-use safety_tags::spec::ReadEvent;
+use safety_tags::spec::AccessEvent;
 use z3::ast::Bool;
 
-pub(super) type Paths = Vec<(Bool, Vec<ReadEvent>)>;
+pub(super) type Paths = Vec<(Bool, Vec<AccessEvent<Bool>>)>;
 
 /// A copy must cover the whole local, including its exact element type.
 fn copy_slot<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> Option<Local> {
@@ -77,7 +77,7 @@ pub(super) fn explore<'tcx>(
                 && source_is_abandoned(tcx, query, local, source, suffixes)
             {
                 for (_, events) in paths {
-                    events.push(ReadEvent::SourceAbandoned);
+                    events.push(AccessEvent::SourceAbandoned);
                 }
             }
         }
@@ -85,9 +85,9 @@ pub(super) fn explore<'tcx>(
     }
     paths[0].1.push(
         if escape::destination_flows_to_return(tcx, query.caller, query.destination) {
-            ReadEvent::ResultReturned
+            AccessEvent::ResultReturned
         } else {
-            ReadEvent::ResultLocal
+            AccessEvent::ResultLocal
         },
     );
 }
@@ -138,7 +138,7 @@ fn explore_drops<'tcx>(
     // Keep observed drops even if a later operation is unsupported.
     let stays_local = |suffix: &[BasicBlock],
                        guard: &mut Bool,
-                       events: &mut Vec<ReadEvent>|
+                       events: &mut Vec<AccessEvent<Bool>>|
      -> Option<()> {
         let mut copies = [source, result];
         let mut dropped = FxHashSet::default();
@@ -253,18 +253,20 @@ fn explore_drops<'tcx>(
                 return None;
             }
             events.push(if released == copies[0] {
-                ReadEvent::SourceDropped
+                AccessEvent::SourceDropped
             } else {
-                ReadEvent::ResultDropped
+                AccessEvent::ResultDropped
             });
             dropped.insert(released);
         }
         None
     };
-    paths.resize_with(suffixes.len(), || (Bool::from_bool(true), Vec::new()));
+    paths.resize_with(suffixes.len().max(1), || {
+        (Bool::from_bool(true), Vec::new())
+    });
     for (suffix, (guard, events)) in suffixes.iter().zip(paths) {
         if stays_local(suffix, guard, events).is_some() {
-            events.push(ReadEvent::ResultLocal);
+            events.push(AccessEvent::ResultLocal);
         }
     }
 }

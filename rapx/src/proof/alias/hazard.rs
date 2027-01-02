@@ -125,17 +125,24 @@ impl AliasTrace {
     }
 
     pub(crate) fn check(self, vm: &VmExecutor<'_>) -> CheckResult {
-        solve(vm, Alias::check(self.state, self.events), self.incomplete)
+        let check = Alias::check(self.state, self.events);
+        solve(vm, [(Bool::from_bool(true), check)], self.incomplete)
     }
 }
 
 pub(super) fn solve(
     vm: &VmExecutor<'_>,
-    constraints: AliasConstraints<Bool>,
+    checks: impl IntoIterator<Item = (Bool, AliasConstraints<Bool>)>,
     incomplete: Bool,
 ) -> CheckResult {
-    let violation = constraints.conflict.resolve(Bool::from_bool).simplify();
-    let unknown = (constraints.unknown.resolve(Bool::from_bool) | incomplete).simplify();
+    let mut violation = Bool::from_bool(false);
+    let mut unknown = incomplete;
+    for (guard, constraints) in checks {
+        violation |= &guard & constraints.conflict.resolve(Bool::from_bool);
+        unknown |= guard & constraints.unknown.resolve(Bool::from_bool);
+    }
+    let violation = violation.simplify();
+    let unknown = unknown.simplify();
     if violation.as_bool() == Some(false) && unknown.as_bool() == Some(false) {
         return CheckResult::ProvedByRule;
     }

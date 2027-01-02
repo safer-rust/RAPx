@@ -348,22 +348,26 @@ pub(crate) fn check_alias_vm<'tcx>(
                 _ => false,
             };
             let copy = matches!(producer, AliasProducer::CopyMemory(_));
-            let count = query
-                .callee
-                .filter(|_| copy)
-                .and_then(|id| pointer_copy::direct_copy_flow(vm_state.tcx, id))
-                .and_then(|_| query.args.get(2))
-                .and_then(|arg| vm_state.value_of_operand(arg).z3_term.as_u64());
+            let count = if copy {
+                query
+                    .callee
+                    .and_then(|id| pointer_copy::direct_copy_flow(vm_state.tcx, id))
+                    .and_then(|_| query.args.get(2))
+                    .and_then(|arg| vm_state.value_of_operand(arg).z3_term.as_u64())
+            } else {
+                Some(1)
+            };
             let mut paths = vec![(Bool::from_bool(true), Vec::new())];
-            if !is_copy && (!copy || count == Some(1)) {
+            if !is_copy && count == Some(1) {
                 read_memory::explore(vm_state, query, source, &value, copy, suffixes, &mut paths);
             }
-            let constraints = if copy {
-                Alias::check_copy(is_copy, count, paths)
-            } else {
-                Alias::check_read(is_copy, paths)
-            };
-            hazard::solve(vm_state, constraints, Bool::from_bool(false))
+            // Never combine drops from different continuations.
+            let checks = paths.into_iter().map(|(guard, events)| {
+                let start = AccessEvent::Duplicate { is_copy, count };
+                let trace = std::iter::once(start).chain(events);
+                (guard, Alias::check(Default::default(), trace))
+            });
+            hazard::solve(vm_state, checks, Bool::from_bool(false))
         }
     }
 }
