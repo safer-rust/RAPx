@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(Align(_ptr, T), kind = "precond")]
+#[rapx::requires(Align::<T>(_ptr), kind = "precond")]
 unsafe fn require_align<T>(_ptr: *const T) {}
 
 // SOUND: contract type parameter T is instantiated to concrete u32 at callsite.

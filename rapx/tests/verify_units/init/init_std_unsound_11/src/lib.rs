@@ -59,19 +59,19 @@ pub fn sound_fully_initialized_large_array() -> u8 {
 }
 
 // Allocation capacity and the initialized prefix are independent.
-#[rapx::requires(Init(_p, u32, _n))]
+#[rapx::requires(Init::<u32>(_p, _n))]
 unsafe fn require_prefix(_p: *const u32, _n: usize) {}
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u32, 2))]
-#[rapx::requires(Init(p, u32))]
+#[rapx::requires(Allocated::<u32>(p, 2))]
+#[rapx::requires(Init::<u32>(p))]
 pub unsafe fn sound_default_prefix(p: *const u32) {
     unsafe { require_prefix(p, 1) }
 }
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u32, 2))]
-#[rapx::requires(Init(p, u32))]
+#[rapx::requires(Allocated::<u32>(p, 2))]
+#[rapx::requires(Init::<u32>(p))]
 pub unsafe fn unsound_default_prefix_as_capacity(p: *const u32) {
     unsafe { require_prefix(p, 2) }
 }

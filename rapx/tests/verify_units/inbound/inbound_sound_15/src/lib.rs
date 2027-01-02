@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 // Called from a generic function, this runs on its generic body, so the types
 // of the cast are `Src` and `Dst`. Core's own `assume_init` casts in such a
 // callee.
-#[rapx::requires(Init(src, Dst))]
+#[rapx::requires(Init::<Dst>(src))]
 unsafe fn cast<Src, Dst>(src: Src) -> Dst {
     unsafe { core::intrinsics::transmute_unchecked(src) }
 }

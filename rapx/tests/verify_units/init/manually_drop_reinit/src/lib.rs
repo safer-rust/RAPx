@@ -43,7 +43,7 @@ struct DetachedNode<T> {
     _tag: u8,
 }
 
-#[rapx::requires(Allocated(_ptr, T, 1))]
+#[rapx::requires(Allocated::<T>(_ptr, 1))]
 unsafe fn require_live_allocation<T>(_ptr: *const T) {}
 
 #[rapx::verify]

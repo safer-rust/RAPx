@@ -108,8 +108,8 @@ fn rebind_property_to_args<'tcx>(
         Property::Or(or) => {
             // Unlike `And`, an `Or` whose disjuncts were individually filtered
             // would leave orphaned place-less disjuncts (e.g. `ValidPtr`'s
-            // `Size(T, 0) || Deref(p)` keeps `Size` after `Deref` is dropped,
-            // and `Size(u8, 0)` then reads as `Failed`).  Treat `Or` as
+            // `Size::<T>(0) || Deref(p)` keeps `Size` after `Deref` is dropped,
+            // and `Size::<u8>(0)` then reads as `Failed`).  Treat `Or` as
             // all-or-nothing too: if any disjunct cannot be restated, drop the
             // whole disjunction.
             let mut ok = true;
@@ -146,7 +146,7 @@ fn rebind_property_arg<'tcx>(
         }
         // Resolve the leaf callee's type parameter to the concrete type
         // argument passed at the call site (e.g. `NonNull::<Node<T>>::as_mut`'s
-        // `Ptr2Ref(self, T)` -> `Ptr2Ref(self, Node<T>)`).
+        // `Ptr2Ref::<T>(self)` -> `Ptr2Ref::<Node<T>>(self)`).
         PropertyArg::Ty(ty) => {
             rebind_ty(ty, callee_args);
             true

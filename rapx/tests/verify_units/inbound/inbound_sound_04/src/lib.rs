@@ -2,8 +2,8 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_src, u32, 1), kind = "precond")]
-#[rapx::requires(InBound(_dst, u32, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_src, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_dst, 1), kind = "precond")]
 unsafe fn require_copy_nonoverlapping_one(_src: *const u32, _dst: *mut u32) {}
 
 // SOUND: simulates copying one element when both source and destination indices are guarded.

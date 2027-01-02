@@ -3,13 +3,13 @@
 
 use std::mem::MaybeUninit;
 
-#[rapx::requires(Init(_buf, u32, 4))]
+#[rapx::requires(Init::<u32>(_buf, 4))]
 unsafe fn require_array(_buf: &[MaybeUninit<u32>; 4]) {}
 
 #[rapx::verify]
 pub fn skip_write(buf: &mut [MaybeUninit<u32>; 4], skip: bool) {
     let mut i = 0;
-    #[rapx::loops::invariant(i <= 4, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= 4, Init::<u32>(buf, i))]
     while i < 4 {
         if !skip {
             buf[i] = MaybeUninit::new(42);

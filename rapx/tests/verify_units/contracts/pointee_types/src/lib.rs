@@ -5,10 +5,10 @@
 #[rapx::requires(Align(p))]
 unsafe fn check_align(p: *const u32) {}
 
-#[rapx::requires(Align(p, u32))]
+#[rapx::requires(Align::<u32>(p))]
 unsafe fn check_explicit(p: *const u8) {}
 
-#[rapx::requires(Allocated(p, _, 2))]
+#[rapx::requires(Allocated(p, 2))]
 unsafe fn check_two(p: *const u32) {}
 
 #[rapx::requires(ValidPtr(p))]

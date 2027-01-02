@@ -86,7 +86,7 @@ pub fn sound_guard_writes_value_back<T>(s: &mut [T], f: fn()) {
 
 // SOUND: any number of places can hold a `Copy` value.
 #[rapx::verify]
-#[rapx::requires(Trait(T, Copy))]
+#[rapx::requires(Trait::<T>(Copy))]
 pub unsafe fn sound_copy_with_copy_contract<T>(s: &mut [T]) {
     if s.len() < 2 {
         return;
@@ -97,9 +97,9 @@ pub unsafe fn sound_copy_with_copy_contract<T>(s: &mut [T]) {
 
 // SOUND: the caller accepts that `*src` is still there.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(src, T, 1))]
-#[rapx::requires(Align(src, T))]
-#[rapx::requires(Init(src, T, 1))]
+#[rapx::requires(ValidPtr::<T>(src, 1))]
+#[rapx::requires(Align::<T>(src))]
+#[rapx::requires(Init::<T>(src, 1))]
 #[rapx::requires(Alias(src))]
 pub unsafe fn sound_copy_with_alias_contract<T>(s: &mut [T], src: *const T) {
     if s.is_empty() {

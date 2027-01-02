@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_loop_inbound(_ptr: *const u32) {}
 
 // SOUND: loop-internal access is guarded by the SCC header condition `i < data.len()`.

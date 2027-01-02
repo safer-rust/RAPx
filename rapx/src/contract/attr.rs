@@ -280,8 +280,13 @@ pub(crate) fn function_ensures<'tcx>(
 ) -> (Vec<DeclarationClause<'tcx>>, Vec<ContractDiagnostic>) {
     let mut diagnostics = Vec::new();
     let mut clauses = if tcx.def_kind(id) == DefKind::Fn {
-        bind_declarations(tcx, declaration_attrs(tcx, id), id,
-            AttributeKind::Ensures("function ensures"), &mut diagnostics)
+        bind_declarations(
+            tcx,
+            declaration_attrs(tcx, id),
+            id,
+            AttributeKind::Ensures("function ensures"),
+            &mut diagnostics,
+        )
     } else {
         Vec::new()
     };

@@ -14,9 +14,9 @@ fn raw_write(ptr: *mut u32, value: u32) {
 
 // UNSOUND: a helper returns a mutable slice, then another helper writes through the original pointer.
 #[rapx::requires(NonNull(ptr))]
-#[rapx::requires(ValidPtr(ptr, u32, len))]
-#[rapx::requires(Align(ptr, u32))]
-#[rapx::requires(Init(ptr, u32, len))]
+#[rapx::requires(ValidPtr::<u32>(ptr, len))]
+#[rapx::requires(Align::<u32>(ptr))]
+#[rapx::requires(Init::<u32>(ptr, len))]
 #[rapx::requires(Owning(ptr))]
 #[rapx::requires(ValidNum(size_of(u32) * len <= isize::MAX))]
 #[rapx::verify]

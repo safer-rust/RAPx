@@ -30,11 +30,11 @@ pub fn unsound_copy_spare_capacity(v: Vec<u32>) -> u32 {
 
 // UNSOUND: the second copy carries the uninitialized value on to `y`.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u32))]
-#[rapx::requires(Align(x, u32))]
-#[rapx::requires(Init(x, u32))]
-#[rapx::requires(ValidPtr(y, u32))]
-#[rapx::requires(Align(y, u32))]
+#[rapx::requires(ValidPtr::<u32>(x))]
+#[rapx::requires(Align::<u32>(x))]
+#[rapx::requires(Init::<u32>(x))]
+#[rapx::requires(ValidPtr::<u32>(y))]
+#[rapx::requires(Align::<u32>(y))]
 pub unsafe fn unsound_copy_uninit_twice(x: *mut u32, y: *mut u32) -> u32 {
     let source = MaybeUninit::<u32>::uninit();
     unsafe {
@@ -46,11 +46,11 @@ pub unsafe fn unsound_copy_uninit_twice(x: *mut u32, y: *mut u32) -> u32 {
 
 // UNSOUND: `x` and `y` may be the same address.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u32))]
-#[rapx::requires(Align(x, u32))]
-#[rapx::requires(ValidPtr(y, u32))]
-#[rapx::requires(Align(y, u32))]
-#[rapx::requires(Init(y, u32))]
+#[rapx::requires(ValidPtr::<u32>(x))]
+#[rapx::requires(Align::<u32>(x))]
+#[rapx::requires(ValidPtr::<u32>(y))]
+#[rapx::requires(Align::<u32>(y))]
+#[rapx::requires(Init::<u32>(y))]
 pub unsafe fn unsound_copy_uninit_over_aliased_pointer(x: *mut u32, y: *mut u32) -> u32 {
     let source = MaybeUninit::<u32>::uninit();
     unsafe {
@@ -61,8 +61,8 @@ pub unsafe fn unsound_copy_uninit_over_aliased_pointer(x: *mut u32, y: *mut u32)
 
 // UNSOUND: only the first element is initialized again.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u32, 2))]
-#[rapx::requires(Align(x, u32))]
+#[rapx::requires(ValidPtr::<u32>(x, 2))]
+#[rapx::requires(Align::<u32>(x))]
 pub unsafe fn unsound_partly_restored(x: *mut u32) -> u32 {
     let source = MaybeUninit::<[u32; 2]>::uninit();
     unsafe {

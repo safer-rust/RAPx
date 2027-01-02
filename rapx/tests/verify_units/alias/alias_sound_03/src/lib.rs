@@ -15,14 +15,14 @@ pub fn sound_box_from_raw_consumes_pointer(value: Box<u32>) -> u32 {
 /// transfer. The caller relinquishes both ownership rights to this function.
 #[rapx::verify]
 #[rapx::requires(NonNull(p))]
-#[rapx::requires(Align(p, T))]
-#[rapx::requires(Allocated(p, T))]
-#[rapx::requires(Init(p, T))]
+#[rapx::requires(Align::<T>(p))]
+#[rapx::requires(Allocated::<T>(p))]
+#[rapx::requires(Init::<T>(p))]
 #[rapx::requires(Owning(p))]
 #[rapx::requires(NonNull(q))]
-#[rapx::requires(Align(q, T))]
-#[rapx::requires(Allocated(q, T))]
-#[rapx::requires(Init(q, T))]
+#[rapx::requires(Align::<T>(q))]
+#[rapx::requires(Allocated::<T>(q))]
+#[rapx::requires(Init::<T>(q))]
 #[rapx::requires(Owning(q))]
 pub unsafe fn take_pair<T>(p: *mut T, q: *mut T) -> (Box<T>, Box<T>) {
     unsafe { (Box::from_raw(p), Box::from_raw(q)) }
@@ -30,9 +30,9 @@ pub unsafe fn take_pair<T>(p: *mut T, q: *mut T) -> (Box<T>, Box<T>) {
 
 #[rapx::verify]
 #[rapx::requires(NonNull(p))]
-#[rapx::requires(Align(p, u32))]
-#[rapx::requires(Allocated(p, u32))]
-#[rapx::requires(Init(p, u32))]
+#[rapx::requires(Align::<u32>(p))]
+#[rapx::requires(Allocated::<u32>(p))]
+#[rapx::requires(Init::<u32>(p))]
 #[rapx::requires(Owning(p))]
 pub unsafe fn independent_raw_owners(p: *mut u32, value: Box<u32>) {
     let own = Box::into_raw(value);

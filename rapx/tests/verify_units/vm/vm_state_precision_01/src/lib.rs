@@ -95,7 +95,7 @@ pub fn literal_big_sound() {
 
 // Keep lifetime boundaries explicit: reusing a local must not revive old provenance.
 use core::intrinsics::mir::*;
-#[rapx::requires(Allocated(p, u32))]
+#[rapx::requires(Allocated::<u32>(p))]
 unsafe fn allocated(p: *const u32) {
     let _ = p;
 }

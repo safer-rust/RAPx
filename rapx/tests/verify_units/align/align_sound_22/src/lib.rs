@@ -7,7 +7,7 @@ pub struct Align8 {
     value: u32,
 }
 
-#[rapx::requires(Align(_ptr, Align8), kind = "precond")]
+#[rapx::requires(Align::<Align8>(_ptr), kind = "precond")]
 unsafe fn require_align8(_ptr: *const Align8) {}
 
 #[rapx::verify]

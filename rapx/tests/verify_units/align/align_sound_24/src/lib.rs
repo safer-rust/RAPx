@@ -10,7 +10,7 @@ pub trait WideAlign {}
 impl WideAlign for u64 {}
 impl WideAlign for u128 {}
 
-#[rapx::requires(Align(_ptr, U), kind = "precond")]
+#[rapx::requires(Align::<U>(_ptr), kind = "precond")]
 unsafe fn require_align_u<U>(_ptr: *const U) {}
 
 // SOUND: &[U] is at least 8-byte aligned, which satisfies every T candidate.

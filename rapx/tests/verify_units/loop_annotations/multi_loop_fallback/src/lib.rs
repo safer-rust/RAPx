@@ -3,7 +3,7 @@
 
 use std::mem::MaybeUninit;
 
-#[rapx::requires(Init(buf, u32, N))]
+#[rapx::requires(Init::<u32>(buf, N))]
 unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let _ = buf;
 }
@@ -11,7 +11,7 @@ unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
 #[rapx::verify]
 pub fn initialize_then_count<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let mut range = 0..N;
-    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    #[rapx::loops::invariant(range.start <= N, Init::<u32>(buf, range.start))]
     while let Some(i) = range.next() {
         buf[i].write(42);
     }

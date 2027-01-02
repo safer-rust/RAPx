@@ -568,14 +568,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 let src = property.try_type_arg_at(0);
                 let dst = property.try_type_arg_at(1);
                 if let (Some(src), Some(dst)) = (src, dst) {
-                    // `SubsliceTransmute([T], [U])` licenses re-interpretation into
+                    // `SubsliceTransmute::<[T], [U]>()` licenses re-interpretation into
                     // the *element* type `U` (the `[U]` slice wrapper unwraps).
                     let dst_elem = match dst.kind_ref() {
                         rustc_middle::ty::TyKind::Slice(e) => *e,
                         _ => dst,
                     };
                     // Find the entry parameter whose pointee slice is `src`
-                    // (e.g. `slice: &[T]` for `SubsliceTransmute([T], [U])`) and
+                    // (e.g. `slice: &[T]` for `SubsliceTransmute::<[T], [U]>()`) and
                     // mark its data allocation.
                     let arg_count = self.frame_body().arg_count;
                     for local_idx in 1..=arg_count {
@@ -738,7 +738,7 @@ impl<'tcx> VmExecutor<'tcx> {
         id
     }
 
-    /// Record the byte range guaranteed by `Allocated(p, T, n)`.
+    /// Record the byte range guaranteed by `Allocated::<T>(p, n)`.
     /// Preserve an existing allocation and its known ranges. Projected
     /// payloads must already have provenance in their container.
     fn assert_allocated_fact(&mut self, property: &Property<'tcx>) {
@@ -839,7 +839,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Get the VmValue for a contract property's target, following field
-    /// projections so that `Align(self.heap, T)` resolves to the `heap` field
+    /// projections so that `Align::<T>(self.heap)` resolves to the `heap` field
     /// value rather than the whole `self` reference.
     fn contract_target_value(&self, property: &Property<'tcx>) -> Option<VmValue<'tcx>> {
         let place = property.target_place()?;
@@ -1243,7 +1243,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 // For a *concrete* alignment, also record `term % align == 0` as a
                 // path condition.  `align_n` is a value invariant that pointer
                 // arithmetic (`ptr.add(n)`) drops, but the alignment fact itself
-                // persists: a downstream `Align(p, T)` on `p = ptr.add(n)` can then
+                // persists: a downstream `Align::<T>(p)` on `p = ptr.add(n)` can then
                 // combine `term % align == 0` with the `n % align == 0` mask fact to
                 // prove `p % align == 0`.  (A symbolic `align_T` is skipped — the
                 // non-linear `% align_T` is not decidable, so `align_n` alone is

@@ -6,8 +6,8 @@ use std::mem::MaybeUninit;
 
 /// # Safety
 /// `ptr` must be non-null, aligned for `u32`, and point to allocated memory.
-#[rapx::requires(ValidPtr(ptr, u32, 1))]
-#[rapx::requires(Align(ptr, u32))]
+#[rapx::requires(ValidPtr::<u32>(ptr, 1))]
+#[rapx::requires(Align::<u32>(ptr))]
 #[rapx::verify]
 unsafe fn maybe_init_slot(ptr: *mut u32, value: u32, flag: bool) {
     if flag {

@@ -54,13 +54,13 @@ pub fn callee_loop_exit(rounds: usize) {
 }
 
 #[inline(never)]
-#[rapx::requires(Init(_buf, u32, 4))]
+#[rapx::requires(Init::<u32>(_buf, 4))]
 unsafe fn require_initialized(_buf: &[MaybeUninit<u32>; 4]) {}
 
 #[inline(never)]
 fn fill_buffer(buf: &mut [MaybeUninit<u32>; 4]) -> usize {
     let mut i = 0;
-    #[rapx::loops::invariant(i <= 4, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= 4, Init::<u32>(buf, i))]
     while i < 4 {
         buf[i] = MaybeUninit::new(42);
         i += 1;
@@ -126,7 +126,7 @@ fn overwrite_chunk(a: &mut u8, b: &mut u8) {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 pub unsafe fn copied_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..i) == mem(y, 0..i)@loop_entry)]
@@ -137,7 +137,7 @@ pub unsafe fn copied_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 pub unsafe fn false_entry(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..chunks) == mem(y, 0..chunks)@loop_entry)]
@@ -147,7 +147,7 @@ pub unsafe fn false_entry(x: *mut u8, y: *mut u8, chunks: usize) {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 pub unsafe fn exchanged_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..i) == mem(y, 0..i)@loop_entry)]
@@ -160,7 +160,7 @@ pub unsafe fn exchanged_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 pub unsafe fn incomplete_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..i) == mem(y, 0..i)@loop_entry)]
@@ -172,7 +172,7 @@ pub unsafe fn incomplete_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 pub unsafe fn overwritten_chunks(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..i) == mem(y, 0..i)@loop_entry)]
@@ -198,7 +198,7 @@ pub unsafe fn potentially_overlapping_chunks(x: *mut u8, y: *mut u8, chunks: usi
 }
 
 #[inline(never)]
-#[rapx::requires(NonOverlap(x, y, u8, chunks))]
+#[rapx::requires(NonOverlap::<u8>(x, y, chunks))]
 unsafe fn contextual_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
     #[rapx::loops::invariant(i <= chunks)]
     #[rapx::loops::invariant(mem(x, 0..i) == mem(y, 0..i)@loop_entry)]
@@ -210,7 +210,7 @@ unsafe fn contextual_exchange(x: *mut u8, y: *mut u8, chunks: usize) {
     }
 }
 
-#[rapx::requires(Init(_x, u8, _count))]
+#[rapx::requires(Init::<u8>(_x, _count))]
 unsafe fn require_initialized_bytes(_x: &[u8], _count: usize) {}
 
 #[rapx::verify]
@@ -228,7 +228,7 @@ pub fn caller_exchanges_bytes(x: &mut [u8], y: &mut [u8]) {
 }
 
 #[inline(never)]
-#[rapx::requires(NonOverlap(x, y, u8, count))]
+#[rapx::requires(NonOverlap::<u8>(x, y, count))]
 #[rapx::requires(ValidNum(count > 0))]
 unsafe fn exchange_prefix_and_last(x: *mut u8, y: *mut u8, count: usize, overwrite: bool) {
     let tail = count % 2;
@@ -1011,9 +1011,9 @@ pub fn check_cycle_unfilled<T>(items: &mut [T]) {
 }
 
 #[inline(never)]
-#[rapx::requires(ValidPtr(p, T, n))]
-#[rapx::requires(Align(p, T))]
-#[rapx::requires(Init(p, T, n))]
+#[rapx::requires(ValidPtr::<T>(p, n))]
+#[rapx::requires(Align::<T>(p))]
+#[rapx::requires(Init::<T>(p, n))]
 unsafe fn cycle_nested<T>(p: *mut T, n: usize) {
     let mut start = 0;
     #[rapx::loops::invariant(start <= n)]

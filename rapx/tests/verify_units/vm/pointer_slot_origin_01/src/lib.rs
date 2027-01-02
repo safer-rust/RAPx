@@ -1,7 +1,7 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
 
-#[rapx::requires(Allocated(pointer, u32, 1), kind = "precond")]
+#[rapx::requires(Allocated::<u32>(pointer, 1), kind = "precond")]
 unsafe fn require_allocated(pointer: *mut u32) {
     let _ = pointer;
 }
@@ -53,7 +53,7 @@ fn replace_wrapper_inner(wrapper: &mut ScalarWrapper, value: u8) {
     };
 }
 
-#[rapx::invariant(Allocated(iter(slots), u32, 1))]
+#[rapx::invariant(Allocated::<u32>(iter(slots), 1))]
 struct InvalidBucket {
     slots: Box<[*mut u32; 1]>,
 }
@@ -318,8 +318,8 @@ pub fn unsound_exposed_struct_field_write() {
 }
 
 #[rapx::verify]
-#[rapx::requires(Allocated(first, u8, 1), kind = "precond")]
-#[rapx::requires(Allocated(second, u8, 1), kind = "precond")]
+#[rapx::requires(Allocated::<u8>(first, 1), kind = "precond")]
+#[rapx::requires(Allocated::<u8>(second, 1), kind = "precond")]
 pub unsafe fn unsound_aliased_raw_parameters(first: *mut u8, second: *mut u8) {
     unsafe {
         *first = 7;

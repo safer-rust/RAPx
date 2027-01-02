@@ -125,7 +125,7 @@ pub(crate) fn atomic_update_check<'tcx>(
     ))
 }
 
-/// Type-level `Allocated(ptr, T, n)` / `Owning(ptr)` obligation check (no VM
+/// Type-level `Allocated::<T>(ptr, n)` / `Owning(ptr)` obligation check (no VM
 /// state required): `Proved` when `T` declares a matching
 /// `#[rapx::invariant(Allocated(ptr))]` / `#[rapx::invariant(Owning(ptr))]`
 /// annotation (optionally restricted to the `field` named in the property).

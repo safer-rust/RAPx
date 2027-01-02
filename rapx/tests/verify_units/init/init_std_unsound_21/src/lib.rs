@@ -49,9 +49,9 @@ pub fn shared_string_spare_read(s: &String) -> u8 {
 
 // Deliberately declare Init before Allocated; their order must not change the result.
 #[rapx::invariant(NonNull(ptr))]
-#[rapx::invariant(Init(ptr, u32, len))]
-#[rapx::invariant(Allocated(ptr, u32, cap))]
-#[rapx::invariant(Align(ptr, u32))]
+#[rapx::invariant(Init::<u32>(ptr, len))]
+#[rapx::invariant(Allocated::<u32>(ptr, cap))]
+#[rapx::invariant(Align::<u32>(ptr))]
 #[rapx::invariant(Owning(ptr))]
 pub struct MyVec {
     ptr: *const u32,
@@ -112,10 +112,10 @@ pub fn boxed_my_vec_spare_read(v: Box<MyVec>) -> u32 {
     unsafe { core::ptr::read(v.ptr.add(4)) }
 }
 
-#[rapx::invariant(Init(data, u8, used))]
-#[rapx::invariant(Allocated(data, u8, slots))]
+#[rapx::invariant(Init::<u8>(data, used))]
+#[rapx::invariant(Allocated::<u8>(data, slots))]
 #[rapx::invariant(NonNull(data))]
-#[rapx::invariant(Align(data, u8))]
+#[rapx::invariant(Align::<u8>(data))]
 pub struct PacketBuffer {
     slots: usize,
     data: *const u8,
@@ -152,24 +152,24 @@ pub fn my_vec_full_capacity_read(v: MyVec) -> u32 {
 }
 
 #[rapx::verify]
-#[rapx::requires(Init(p, u32, 1))]
-#[rapx::requires(ValidPtr(p, u32, 2))]
-#[rapx::requires(Align(p, u32))]
+#[rapx::requires(Init::<u32>(p, 1))]
+#[rapx::requires(ValidPtr::<u32>(p, 2))]
+#[rapx::requires(Align::<u32>(p))]
 pub unsafe fn init_before_range(p: *const u32) -> u32 {
     unsafe { core::ptr::read(p.add(1)) }
 }
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(p, u32, 2))]
-#[rapx::requires(Align(p, u32))]
-#[rapx::requires(Init(p, u32, 1))]
+#[rapx::requires(ValidPtr::<u32>(p, 2))]
+#[rapx::requires(Align::<u32>(p))]
+#[rapx::requires(Init::<u32>(p, 1))]
 pub unsafe fn init_after_range(p: *const u32) -> u32 {
     unsafe { core::ptr::read(p.add(1)) }
 }
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(p, u32, 2))]
-#[rapx::requires(Align(p, u32))]
+#[rapx::requires(ValidPtr::<u32>(p, 2))]
+#[rapx::requires(Align::<u32>(p))]
 #[rapx::requires(Owning(p))]
 pub unsafe fn ownership_without_init(p: *mut u32) -> u32 {
     unsafe { core::ptr::read(p.add(1)) }

@@ -7,17 +7,17 @@
 pub unsafe fn index(s: &[u8], i: usize) {}
 
 #[rapx::verify]
-#[rapx::requires(InBound(p, T))]
+#[rapx::requires(InBound::<T>(p))]
 pub unsafe fn ptr<T>(p: *const T) {}
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u32, allocator = Global))]
+#[rapx::requires(Allocated::<u32>(p, allocator = Global))]
 pub unsafe fn alloc(p: *const u32) {}
 
 // T is visible in both the type and value namespaces.
 #[allow(non_snake_case)]
 #[rapx::verify]
-#[rapx::requires(InBound(s, T))]
+#[rapx::requires(InBound::<T>(s))]
 pub unsafe fn ambiguous<T>(s: &[u8], T: usize) {}
 
 #[rapx::verify]

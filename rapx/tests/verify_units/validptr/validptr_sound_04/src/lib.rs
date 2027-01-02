@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(ValidPtr(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(ValidPtr::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_valid_ptr_one(_ptr: *const u32) {}
 
 // SOUND: each SCC iteration proves one in-bounds element pointer.

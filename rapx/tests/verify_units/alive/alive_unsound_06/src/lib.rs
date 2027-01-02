@@ -3,9 +3,9 @@
 #![allow(unused)]
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'b))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn as_ref_mut<'b>(ptr: *mut i32) -> &'b mut i32 {
@@ -16,9 +16,9 @@ pub unsafe fn as_ref_mut<'b>(ptr: *mut i32) -> &'b mut i32 {
 // `Alive(ptr, 'b)` with `'b: 'a` (`'b` outlives `'a`, the longer region) — a
 // lifetime widening, not a use-after-free.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn widen<'a, 'b: 'a>(ptr: *mut i32) -> &'b mut i32 {
@@ -28,18 +28,18 @@ pub unsafe fn widen<'a, 'b: 'a>(ptr: *mut i32) -> &'b mut i32 {
 
 // The lifetime is sufficient, but the caller has not promised exclusivity.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'b))]
 pub unsafe fn missing_alias<'b>(ptr: *mut i32) -> &'b mut i32 {
     unsafe { as_ref_mut(ptr) }
 }
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'b))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn two_views<'b>(ptr: *mut i32) -> &'b mut i32 {

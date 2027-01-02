@@ -5,8 +5,8 @@
 use std::marker::PhantomData;
 
 #[rapx::invariant(NonNull(ptr))]
-#[rapx::invariant(ValidPtr(ptr, T, len))]
-#[rapx::invariant(Init(ptr, T, len))]
+#[rapx::invariant(ValidPtr::<T>(ptr, len))]
+#[rapx::invariant(Init::<T>(ptr, len))]
 pub struct DangerousAliaser<'a, T> {
     ptr: *mut T,
     len: usize,

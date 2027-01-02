@@ -2,7 +2,7 @@
 #![allow(internal_features)]
 #![register_tool(rapx)]
 
-#[rapx::requires(Size(u32, n))]
+#[rapx::requires(Size::<u32>(n))]
 unsafe fn expect_size(n: usize) {
     let _ = n;
 }
@@ -24,7 +24,7 @@ pub fn guarded_size(n: usize) {
     }
 }
 
-#[rapx::requires(Size([u8], 1))]
+#[rapx::requires(Size::<[u8]>(1))]
 unsafe fn expect_slice_size() {}
 
 #[rapx::verify]
@@ -220,7 +220,7 @@ pub fn intrinsic_zst_offset(p: &()) -> isize {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonZST(T))]
+#[rapx::requires(NonZST::<T>())]
 pub unsafe fn intrinsic_non_zst_offset<T>(p: &T) -> isize {
     let p = core::ptr::from_ref(p);
     unsafe { core::intrinsics::ptr_offset_from(p, p) }

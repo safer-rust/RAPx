@@ -436,7 +436,7 @@ impl<'tcx> VerifyTargetCollector<'tcx> {
             .collect();
 
         // Keep the types in source contracts in the same instance as the
-        // MIR. In particular Typed(ptr, Node<T>) keys the allocation view.
+        // MIR. In particular Typed::<Node<T>>(ptr) keys the allocation view.
         let mut loop_annotations = self.collected_loops(def_id).by_header.clone();
         if let (Some(_), Some(inst)) = (body, instance) {
             for property in caller_requires

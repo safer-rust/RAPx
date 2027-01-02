@@ -16,19 +16,19 @@ pub enum Tiny {
     One = 1,
 }
 
-#[rapx::requires(Typed(_ptr, u32), kind = "precond")]
+#[rapx::requires(Typed::<u32>(_ptr), kind = "precond")]
 unsafe fn require_typed_u32(_ptr: *const u32) {}
 
-#[rapx::requires(Typed(_ptr, bool), kind = "precond")]
+#[rapx::requires(Typed::<bool>(_ptr), kind = "precond")]
 unsafe fn require_typed_bool(_ptr: *const bool) {}
 
-#[rapx::requires(Typed(_ptr, char), kind = "precond")]
+#[rapx::requires(Typed::<char>(_ptr), kind = "precond")]
 unsafe fn require_typed_char(_ptr: *const char) {}
 
-#[rapx::requires(Typed(_ptr, T), kind = "precond")]
+#[rapx::requires(Typed::<T>(_ptr), kind = "precond")]
 unsafe fn require_typed_t<T>(_ptr: *const T) {}
 
-#[rapx::requires(Typed(_ptr, Tiny), kind = "precond")]
+#[rapx::requires(Typed::<Tiny>(_ptr), kind = "precond")]
 unsafe fn require_typed_tiny(_ptr: *const Tiny) {}
 
 // SOUND: a raw pointer derived from `&u32` keeps the original pointee type.
@@ -215,7 +215,7 @@ pub fn unsound_scc_overwrites_with_untyped_source(good: &u32, bytes: &[u8; 4], m
 }
 
 // Use byte pointers so a cast to the expected type cannot supply layout evidence.
-#[rapx::requires(Typed(_ptr, char), kind = "precond")]
+#[rapx::requires(Typed::<char>(_ptr), kind = "precond")]
 unsafe fn require_char_field(_ptr: *const u8) {}
 
 #[repr(C)]
@@ -255,7 +255,7 @@ pub fn field_after_zst(value: &WithZst) {
     unsafe { require_char_field(ptr) }
 }
 
-#[rapx::requires(Typed(_ptr, char, 2), kind = "precond")]
+#[rapx::requires(Typed::<char>(_ptr, 2), kind = "precond")]
 unsafe fn require_two_chars(_ptr: *const u8) {}
 
 #[rapx::verify]
@@ -276,7 +276,7 @@ pub union Choice {
     tag: u8,
 }
 
-#[rapx::requires(Typed(_ptr, bool), kind = "precond")]
+#[rapx::requires(Typed::<bool>(_ptr), kind = "precond")]
 unsafe fn require_bool_field(_ptr: *const u8) {}
 
 #[rapx::verify]
@@ -296,7 +296,7 @@ pub fn adjacent_chars(value: &Adjacent) {
     unsafe { require_two_chars((&raw const value.first).cast()) }
 }
 
-#[rapx::requires(Typed(_ptr, bool, 2), kind = "precond")]
+#[rapx::requires(Typed::<bool>(_ptr, 2), kind = "precond")]
 unsafe fn require_two_bools(_ptr: *const u8) {}
 
 #[rapx::verify]
@@ -308,7 +308,7 @@ pub fn single_write_for_pair(bytes: &mut [u8; 2], flag: bool) {
     }
 }
 
-#[rapx::requires(Typed(_ptr, bool, n), kind = "precond")]
+#[rapx::requires(Typed::<bool>(_ptr, n), kind = "precond")]
 unsafe fn require_bools(_ptr: *const u8, n: usize) {
     let _ = n;
 }
@@ -356,7 +356,7 @@ pub fn unknown_range(pair: &Flag, n: usize) {
     }
 }
 
-#[rapx::requires(Typed(_ptr, char, n), kind = "precond")]
+#[rapx::requires(Typed::<char>(_ptr, n), kind = "precond")]
 unsafe fn require_chars(_ptr: *const u8, n: usize) {
     let _ = n;
 }

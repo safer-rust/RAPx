@@ -53,7 +53,7 @@ pub(in crate::verify) fn repeat_for_target<'tcx>(
         for property in properties.iter() {
             // Expand `Or` compound contracts into their atoms so the
             // loop planner reasons about the underlying primitives (e.g.
-            // `ValidPtr = Size(T,0) || Deref` → `Allocated`/`InBound`).
+            // `ValidPtr = Size::<T>(0) || Deref` → `Allocated`/`InBound`).
             let mut atoms = Vec::new();
             collect_atoms(property, &mut atoms);
             for atom in atoms {

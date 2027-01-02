@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(Allocated(_ptr, u32), kind = "precond")]
+#[rapx::requires(Allocated::<u32>(_ptr), kind = "precond")]
 unsafe fn require_allocated_u32(_ptr: *const u32) {}
 
 // SOUND: raw pointer is derived from a live stack local.

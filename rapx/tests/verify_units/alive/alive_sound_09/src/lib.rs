@@ -3,20 +3,20 @@
 
 use std::marker::PhantomData;
 
-#[rapx::invariant(Align(ptr, u32))]
-#[rapx::invariant(Allocated(ptr, u32, 1))]
-#[rapx::invariant(InBound(ptr, u32, 1))]
-#[rapx::invariant(Init(ptr, u32, 1))]
+#[rapx::invariant(Align::<u32>(ptr))]
+#[rapx::invariant(Allocated::<u32>(ptr, 1))]
+#[rapx::invariant(InBound::<u32>(ptr, 1))]
+#[rapx::invariant(Init::<u32>(ptr, 1))]
 #[rapx::invariant(Alive(ptr, 'a))]
 pub struct Cursor<'a> {
     ptr: *const u32,
     _marker: PhantomData<&'a u32>,
 }
 
-#[rapx::requires(Align(ptr, u32))]
-#[rapx::requires(Allocated(ptr, u32, 1))]
-#[rapx::requires(InBound(ptr, u32, 1))]
-#[rapx::requires(Init(ptr, u32, 1))]
+#[rapx::requires(Align::<u32>(ptr))]
+#[rapx::requires(Allocated::<u32>(ptr, 1))]
+#[rapx::requires(InBound::<u32>(ptr, 1))]
+#[rapx::requires(Init::<u32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'b))]
 unsafe fn as_ref<'b>(ptr: *const u32) -> &'b u32 {
     unsafe { &*ptr }

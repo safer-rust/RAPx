@@ -11,7 +11,7 @@ pub fn unsound_invalid_utf8_literal() -> usize {
     s.len()
 }
 
-#[rapx::requires(ValidString(ptr, u8, len))]
+#[rapx::requires(ValidString::<u8>(ptr, len))]
 unsafe fn require_utf8(ptr: *const u8, len: usize) { let _ = (ptr, len); }
 
 // UNSOUND: the full buffer is valid UTF-8, but the one-byte prefix is not.
@@ -22,7 +22,7 @@ pub fn unsound_truncated_utf8() {
 }
 
 // A contract for one byte must not establish UTF-8 validity for two bytes.
-#[rapx::requires(ValidString(ptr, u8, 1))]
+#[rapx::requires(ValidString::<u8>(ptr, 1))]
 #[rapx::verify]
 pub unsafe fn unproved_utf8_extension(ptr: *const u8) {
     unsafe { require_utf8(ptr, 2); }

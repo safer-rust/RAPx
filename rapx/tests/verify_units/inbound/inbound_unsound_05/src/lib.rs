@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_branch_inbound(_ptr: *const u32) {}
 
 // UNSOUND: only one branch uses the guarded index; the other uses an unguarded one.

@@ -30,7 +30,7 @@ fn slice_postcond_verify() {
     assert_contain(&block("Opaque"), "result: UNKNOWN");
     // `Self::Output` comes from the trait, however the impl spells its return type.
     let at = block("At");
-    assert_contain(&at, "InBound(return, T)");
+    assert_contain(&at, "InBound::<T>(return)");
     assert_contain(&at, "InBound | Proved");
     assert_contain(&at, "SliceOffset | Proved");
     assert_contain(&at, "result: SOUND");
@@ -46,7 +46,7 @@ fn slice_postcond_verify() {
     }
     assert_contain(&block("ZstRange"), "SliceOffset | Proved");
     let different = block("Different");
-    assert_contain(&different, "Size(u32, 1)");
+    assert_contain(&different, "Size::<u32>(1)");
     assert_contain(&different, "Size | Failed");
     assert_contain(&different, "result: UNSOUND");
     // `InBound(s, r)` bounds the end of the range `r`.

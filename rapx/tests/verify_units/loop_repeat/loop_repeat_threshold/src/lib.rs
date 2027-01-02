@@ -4,19 +4,19 @@
 
 use core::mem::MaybeUninit;
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_align_u32(_ptr: *const u32) {}
 
 #[rapx::requires(NonNull(_ptr), kind = "precond")]
 unsafe fn require_nonnull_u32(_ptr: *const u32) {}
 
-#[rapx::requires(InBound(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_inbound_u32(_ptr: *const u32) {}
 
-#[rapx::requires(Allocated(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(Allocated::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_allocated_u32(_ptr: *const u32) {}
 
-#[rapx::requires(ValidPtr(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(ValidPtr::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_validptr_u32(_ptr: *const u32) {}
 
 #[rapx::requires(Deref(_ptr), kind = "precond")]

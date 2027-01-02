@@ -8,7 +8,7 @@ pub enum Selector {
     Second,
 }
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_align_arg0(_ptr: *const u32) {}
 
 // SOUND: both SCC paths produce a u32-aligned pointer before the unsafe API.

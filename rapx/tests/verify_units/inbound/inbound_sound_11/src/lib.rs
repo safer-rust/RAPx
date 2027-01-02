@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, u32, 2), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_ptr, 2), kind = "precond")]
 unsafe fn require_inbound_u32_two(_ptr: *const u32) {}
 
 // SOUND: Vec::from_raw_parts retakes ownership of a non-empty allocation; the

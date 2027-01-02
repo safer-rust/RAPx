@@ -4,8 +4,8 @@
 
 use std::ptr::NonNull;
 
-#[rapx::invariant(Deref(ptr, _, capacity))]
-#[rapx::invariant(Align(ptr, usize))]
+#[rapx::invariant(Deref::<_>(ptr, capacity))]
+#[rapx::invariant(Align::<usize>(ptr))]
 #[rapx::invariant(Owning(ptr))]
 #[rapx::invariant(ValidNum(offset <= capacity))]
 pub struct BumpAllocator {

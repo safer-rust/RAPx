@@ -99,7 +99,7 @@ fn loop_invariant_alternatives() {
         assert_not_contain(report, "loop induction at");
         assert_not_contain(report, "loop contract proof: SOUND");
     }
-    assert_contain(&output, "ValidPtr(current, _, 2)");
+    assert_contain(&output, "ValidPtr::<_>(current, 2)");
 }
 
 #[test]
@@ -238,10 +238,10 @@ fn loop_invariant_init_operands() {
             assert_contain(proof, "symbolic iterator induction");
         }
         if function == "initialize_iter_mut_write_then_use" {
-            assert_contain(proof, "induction) Init(buf, u32,");
+            assert_contain(proof, "induction) Init::<u32>(buf,");
         }
         if matches!(function, "initialize_while_then_use" | "initialize_range_then_use") {
-            assert_contain(proof, "normal exit) Init(buf, u32,");
+            assert_contain(proof, "normal exit) Init::<u32>(buf,");
         }
         assert_contain(proof, "Init | Proved");
         assert_not_contain(proof, "Init | Unknown");
@@ -274,19 +274,19 @@ fn loop_invariant_init_iter_mut_requires_the_correct_write() {
     );
     assert_function_result(&output, "early_break_while_then_use", "UNSOUND");
     let broken_exit = extract_block_after(&output, "function: early_break_while_then_use");
-    assert_contain(broken_exit, "normal exit) Init(buf, u32,");
+    assert_contain(broken_exit, "normal exit) Init::<u32>(buf,");
     assert_contain(broken_exit, "Init | Failed");
     assert_function_result(&output, "early_break_range", "UNKNOWN");
     let broken_range = extract_block_after(&output, "function: early_break_range");
-    assert_contain(broken_range, "normal exit) Init(buf, u32,");
+    assert_contain(broken_range, "normal exit) Init::<u32>(buf,");
     assert_contain(broken_range, "Init | Unknown");
     assert_function_result(&output, "early_break_range_manual", "UNKNOWN");
     let manual_break = extract_block_after(&output, "function: early_break_range_manual");
-    assert_contain(manual_break, "normal exit) Init(buf, u32,");
+    assert_contain(manual_break, "normal exit) Init::<u32>(buf,");
     assert_contain(manual_break, "Init | Unknown");
     assert_function_result(&output, "shorten_range_manual", "UNKNOWN");
     let shortened = extract_block_after(&output, "function: shorten_range_manual");
-    assert_contain(shortened, "normal exit) Init(buf, u32,");
+    assert_contain(shortened, "normal exit) Init::<u32>(buf,");
     assert_contain(shortened, "Init | Unknown");
     let skipped_iter = extract_block_after(&output, "function: skip_iter_mut_assign_then_use");
     assert_contain(skipped_iter, "loop contract proof: UNKNOWN");
@@ -435,7 +435,7 @@ fn loop_invariant_init_summary() {
         &output,
         "read_after_previous_overwrite (proof: UNKNOWN, assumed: no)",
     );
-    assert_contain(&output, "Init(buf, u32, 3): Unknown");
+    assert_contain(&output, "Init::<u32>(buf, 3): Unknown");
 
     let output = run_loop_case("rebound_buffer", CMD_VERIFY_STANDARD);
     let rebound = extract_block_after(&output, "function: rebound_buffer");
@@ -790,8 +790,8 @@ fn loop_slice_permutation_preserves_initialization_only() {
         assert_function_result(output, name, "SOUND");
         let proof = extract_block_after(output, &format!("function: {name}"));
         assert_contain(proof, "proved loop exit");
-        assert_contain(proof, "Init(a, u32, a.len()) | Proved");
-        assert_contain(proof, "Init(b, u32, b.len()) | Proved");
+        assert_contain(proof, "Init::<u32>(a, a.len()) | Proved");
+        assert_contain(proof, "Init::<u32>(b, b.len()) | Proved");
     }
     let extra = extract_block_after(output, "function: permutation_extra_store");
     assert_contain(extra, "with loop bound");

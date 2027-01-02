@@ -549,6 +549,12 @@ fn formula_group<T>(
 /// Render alternatives with their conjunctions intact, including nested roles.
 fn formula<'tcx>(property: &Property<'tcx>, names: &ReportNames<'tcx>, limit: usize) -> String {
     if let Some(origin) = property.origin() {
+        if safety_tags::bind::expand::Registry::builtins()
+            .lookup(&origin.name)
+            .is_some()
+        {
+            return property.display_for_report(names);
+        }
         return if origin.args.is_empty() {
             origin.name.clone()
         } else {

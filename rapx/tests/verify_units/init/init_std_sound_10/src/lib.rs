@@ -8,10 +8,10 @@ use std::ptr;
 // SOUND: the body of `ptr::swap`. A copy may move uninitialized memory, so
 // nothing has to be initialized.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, T))]
-#[rapx::requires(Align(x, T))]
-#[rapx::requires(ValidPtr(y, T))]
-#[rapx::requires(Align(y, T))]
+#[rapx::requires(ValidPtr::<T>(x))]
+#[rapx::requires(Align::<T>(x))]
+#[rapx::requires(ValidPtr::<T>(y))]
+#[rapx::requires(Align::<T>(y))]
 pub unsafe fn sound_swap<T>(x: *mut T, y: *mut T) {
     let mut tmp = MaybeUninit::<T>::uninit();
     unsafe {
@@ -23,11 +23,11 @@ pub unsafe fn sound_swap<T>(x: *mut T, y: *mut T) {
 
 // SOUND: `tmp` receives an initialized value and passes it on.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u32))]
-#[rapx::requires(Align(x, u32))]
-#[rapx::requires(ValidPtr(y, u32))]
-#[rapx::requires(Align(y, u32))]
-#[rapx::requires(Init(y, u32))]
+#[rapx::requires(ValidPtr::<u32>(x))]
+#[rapx::requires(Align::<u32>(x))]
+#[rapx::requires(ValidPtr::<u32>(y))]
+#[rapx::requires(Align::<u32>(y))]
+#[rapx::requires(Init::<u32>(y))]
 pub unsafe fn sound_copy_through_scratch(x: *mut u32, y: *mut u32) -> u32 {
     let mut tmp = MaybeUninit::<u32>::uninit();
     unsafe {
@@ -49,12 +49,12 @@ pub fn sound_copy_new_into_slice(dst: &mut [u32]) {
 
 // SOUND: `y` does not overlap the uninitialized `x`.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u32))]
-#[rapx::requires(Align(x, u32))]
-#[rapx::requires(ValidPtr(y, u32))]
-#[rapx::requires(Align(y, u32))]
-#[rapx::requires(Init(y, u32))]
-#[rapx::requires(NonOverlap(x, y, u32, 1))]
+#[rapx::requires(ValidPtr::<u32>(x))]
+#[rapx::requires(Align::<u32>(x))]
+#[rapx::requires(ValidPtr::<u32>(y))]
+#[rapx::requires(Align::<u32>(y))]
+#[rapx::requires(Init::<u32>(y))]
+#[rapx::requires(NonOverlap::<u32>(x, y, 1))]
 pub unsafe fn sound_copy_uninit_next_to_pointer(x: *mut u32, y: *mut u32) -> u32 {
     let source = MaybeUninit::<u32>::uninit();
     unsafe {

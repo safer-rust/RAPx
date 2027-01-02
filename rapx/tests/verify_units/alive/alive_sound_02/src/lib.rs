@@ -4,9 +4,9 @@
 
 use std::marker::PhantomData;
 
-#[rapx::invariant(Align(ptr, T))]
-#[rapx::invariant(ValidPtr(ptr, T, len))]
-#[rapx::invariant(Init(ptr, T, len))]
+#[rapx::invariant(Align::<T>(ptr))]
+#[rapx::invariant(ValidPtr::<T>(ptr, len))]
+#[rapx::invariant(Init::<T>(ptr, len))]
 #[rapx::invariant(Alive(ptr, 'a, size_of(T) * len))]
 pub struct MutSliceHost<'a, T> {
     ptr: *mut T,

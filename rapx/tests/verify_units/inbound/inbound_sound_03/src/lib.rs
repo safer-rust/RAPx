@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, T, 1), kind = "precond")]
+#[rapx::requires(InBound::<T>(_ptr, 1), kind = "precond")]
 unsafe fn require_get_unchecked_like<T>(_ptr: *const T) {}
 
 // SOUND: simulates `slice::get_unchecked::<T>(index)` with a generic pointee type.

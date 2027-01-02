@@ -10,7 +10,7 @@ pub trait WideAlign {}
 impl WideAlign for u64 {}
 impl WideAlign for u128 {}
 
-#[rapx::requires(Align(_ptr, T), kind = "precond")]
+#[rapx::requires(Align::<T>(_ptr), kind = "precond")]
 unsafe fn require_align<T>(_ptr: *const T) {}
 
 // UNSOUND: T may require u64/u128 alignment, but the source may be u8/u16.

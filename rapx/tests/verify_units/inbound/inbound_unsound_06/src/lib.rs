@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(InBound::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_scc_inbound(_ptr: *const u32) {}
 
 // The final iteration checks a one-past pointer.

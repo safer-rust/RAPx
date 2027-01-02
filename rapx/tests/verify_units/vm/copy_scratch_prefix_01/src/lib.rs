@@ -5,7 +5,7 @@
 
 use core::{mem::MaybeUninit, ptr};
 
-#[rapx::requires(Init(pointer, u32, count))]
+#[rapx::requires(Init::<u32>(pointer, count))]
 unsafe fn require_init(pointer: *const u32, count: usize) {}
 
 #[rapx::verify]

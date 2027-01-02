@@ -3,17 +3,17 @@
 #![allow(unused)]
 
 #[rapx::invariant(NonNull(ptr))]
-#[rapx::invariant(ValidPtr(ptr, i32, 1))]
-#[rapx::invariant(Align(ptr, i32))]
-#[rapx::invariant(Init(ptr, i32, 1))]
+#[rapx::invariant(ValidPtr::<i32>(ptr, 1))]
+#[rapx::invariant(Align::<i32>(ptr))]
+#[rapx::invariant(Init::<i32>(ptr, 1))]
 pub struct Holder {
     ptr: *mut i32,
 }
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn as_ref_mut<'a>(ptr: *mut i32) -> &'a mut i32 {

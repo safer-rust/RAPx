@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 #![allow(dangling_pointers_from_locals)]
 
-#[rapx::requires(Allocated(_ptr, u32, 1), kind = "precond")]
+#[rapx::requires(Allocated::<u32>(_ptr, 1), kind = "precond")]
 unsafe fn require_allocated_u32(_ptr: *const u32) {}
 
 fn dangling_ptr() -> *const u32 {

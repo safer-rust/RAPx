@@ -69,9 +69,9 @@ pub fn unsound_copy_bytes_over_bool_field(s: &mut [Entry], src: &[u8]) {
 
 // UNSOUND: `x` and `y` can point to the same byte.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u8))]
-#[rapx::requires(ValidPtr(y, bool))]
-#[rapx::requires(Init(y, bool))]
+#[rapx::requires(ValidPtr::<u8>(x))]
+#[rapx::requires(ValidPtr::<bool>(y))]
+#[rapx::requires(Init::<bool>(y))]
 pub unsafe fn unsound_write_byte_over_aliased_pointer(x: *mut u8, y: *mut bool) -> bool {
     unsafe {
         x.write(2);

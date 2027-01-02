@@ -8,8 +8,8 @@ use std::slice;
 /// UNSOUND: same as above with explicit `len`, but *missing Alias*.
 #[rapx::verify]
 #[rapx::requires(NonNull(ptr))]
-#[rapx::requires(ValidPtr(ptr, u8, len * 2))]
-#[rapx::requires(Init(ptr, u8, len * 2))]
+#[rapx::requires(ValidPtr::<u8>(ptr, len * 2))]
+#[rapx::requires(Init::<u8>(ptr, len * 2))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Owning(ptr))]
 pub unsafe fn as_bytes_mut_ptr_len_missing_alias<'a>(

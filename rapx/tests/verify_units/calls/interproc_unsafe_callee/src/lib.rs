@@ -4,7 +4,7 @@
 
 // (1) Unsafe callee with a `requires` contract: the checkpoint must still be
 //     enforced even when the callee is inlined.
-#[rapx::requires(ValidPtr(ptr, u32, 1))]
+#[rapx::requires(ValidPtr::<u32>(ptr, 1))]
 #[rapx::verify]
 pub unsafe fn read_ptr(ptr: *const u32) -> u32 {
     unsafe { *ptr }

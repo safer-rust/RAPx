@@ -5,9 +5,9 @@
 // Like `core::slice::rotate::ptr_rotate`, which rotates `[mid - left, mid + right)`.
 // The negative count covers the elements before `mid`.
 #[rapx::requires(NonNull(mid), kind = "precond")]
-#[rapx::requires(Align(mid, T), kind = "precond")]
-#[rapx::requires(ValidPtr(mid, T, right), kind = "precond")]
-#[rapx::requires(InBound(mid, T, -left), kind = "precond")]
+#[rapx::requires(Align::<T>(mid), kind = "precond")]
+#[rapx::requires(ValidPtr::<T>(mid, right), kind = "precond")]
+#[rapx::requires(InBound::<T>(mid, -left), kind = "precond")]
 unsafe fn ptr_rotate<T>(left: usize, mid: *mut T, right: usize) {}
 
 // UNSOUND: `left` is one more than `mid`, so the rotated range starts one

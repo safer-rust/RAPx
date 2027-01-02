@@ -3,10 +3,10 @@
 #![allow(dead_code)]
 
 #[rapx::invariant(NonNull(next))]
-#[rapx::invariant(Allocated(next, Node, 1))]
-#[rapx::invariant(InBound(next, Node, 1))]
-#[rapx::invariant(Align(next, Node))]
-#[rapx::invariant(Init(next, Node, 1))]
+#[rapx::invariant(Allocated::<Node>(next, 1))]
+#[rapx::invariant(InBound::<Node>(next, 1))]
+#[rapx::invariant(Align::<Node>(next))]
+#[rapx::invariant(Init::<Node>(next, 1))]
 struct Node {
     next: *mut Node,
 }

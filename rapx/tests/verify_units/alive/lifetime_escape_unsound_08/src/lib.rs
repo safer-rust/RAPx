@@ -51,10 +51,10 @@ fn wrap<T>(value: T) -> Option<T> {
     Some(value)
 }
 
-#[rapx::invariant(Align(ptr, u32))]
-#[rapx::invariant(Allocated(ptr, u32, 1))]
-#[rapx::invariant(InBound(ptr, u32, 1))]
-#[rapx::invariant(Init(ptr, u32, 1))]
+#[rapx::invariant(Align::<u32>(ptr))]
+#[rapx::invariant(Allocated::<u32>(ptr, 1))]
+#[rapx::invariant(InBound::<u32>(ptr, 1))]
+#[rapx::invariant(Init::<u32>(ptr, 1))]
 #[rapx::invariant(Alive(ptr, 'a))]
 pub struct Cursor<'a> {
     ptr: *const u32,

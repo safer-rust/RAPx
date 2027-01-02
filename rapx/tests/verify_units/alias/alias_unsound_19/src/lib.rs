@@ -9,8 +9,8 @@ use std::slice;
 /// but *missing Alias* hazard contract.
 #[rapx::verify]
 #[rapx::requires(NonNull(ptr))]
-#[rapx::requires(ValidPtr(ptr, u8, 2))]
-#[rapx::requires(Init(ptr, u8, 2))]
+#[rapx::requires(ValidPtr::<u8>(ptr, 2))]
+#[rapx::requires(Init::<u8>(ptr, 2))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Owning(ptr))]
 pub unsafe fn as_bytes_mut_ptr_missing_alias<'a>(ptr: *mut u16) -> &'a mut [u8] {

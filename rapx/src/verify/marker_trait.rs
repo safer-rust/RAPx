@@ -138,7 +138,7 @@ impl<'tcx> MarkerTraitVerifier<'tcx> {
                     uni_internal_mut_check(self.tcx, ty)
                 }
                 PropertyKind::Allocated | PropertyKind::Owning => {
-                    // Type-level `Allocated(ptr, T, n)` / `Owning(ptr)` reached
+                    // Type-level `Allocated::<T>(ptr, n)` / `Owning(ptr)` reached
                     // through a `TamedRawPtr` compound: check that the type declares
                     // a matching `#[rapx::invariant(...)]` (optionally restricted to
                     // the field named in the property).

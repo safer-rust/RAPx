@@ -3,9 +3,9 @@
 #![allow(unused)]
 
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'b))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn as_ref_mut<'b>(ptr: *mut i32) -> &'b mut i32 {
@@ -15,9 +15,9 @@ pub unsafe fn as_ref_mut<'b>(ptr: *mut i32) -> &'b mut i32 {
 // SOUND: `ptr` is `Alive(ptr, 'a)` with `'a: 'b` (`'a` outlives `'b`), so the
 // longer assumption covers the shorter demand — a lifetime narrowing.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn narrow<'a: 'b, 'b>(ptr: *mut i32) -> &'b mut i32 {
@@ -27,9 +27,9 @@ pub unsafe fn narrow<'a: 'b, 'b>(ptr: *mut i32) -> &'b mut i32 {
 
 // A value parameter and a lifetime can share the same spelling.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(ptr, i32, 1))]
-#[rapx::requires(Align(ptr, i32))]
-#[rapx::requires(Init(ptr, i32, 1))]
+#[rapx::requires(ValidPtr::<i32>(ptr, 1))]
+#[rapx::requires(Align::<i32>(ptr))]
+#[rapx::requires(Init::<i32>(ptr, 1))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn same_spelling<'a: 'b, 'b>(ptr: *mut i32, a: usize) -> &'b mut i32 {

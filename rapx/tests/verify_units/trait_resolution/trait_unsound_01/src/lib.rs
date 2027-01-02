@@ -6,7 +6,7 @@ unsafe trait Buffer {
     #[rapx::ensures(NonNull(return))]
     fn as_bytes(&self) -> &[u8];
 
-    #[rapx::requires(InBound(index, u8, 1))]
+    #[rapx::requires(InBound::<u8>(index, 1))]
     unsafe fn get_unchecked(&self, index: usize) -> u8;
 }
 

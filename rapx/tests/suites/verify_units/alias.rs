@@ -33,7 +33,7 @@ fn lifetime_escape_sound_03() {
         .split_once("--- invariants ---")
         .expect("missing return invariants");
     for part in ["return.0", "return.1"] {
-        assert_contain(returned, &format!("Allocated({part}, T, {part}.len()) | Proved"));
+        assert_contain(returned, &format!("Allocated::<T>({part}, {part}.len()) | Proved"));
         assert_contain(returned, &format!("Alive({part}) | Proved"));
     }
 }
@@ -434,7 +434,7 @@ fn alias_reference_views() {
     for name in ["alias_ref", "alias_mut", "same_branch"] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
-        assert_contain(block, "any(Null(self), Ptr2Ref(self, T)) | Failed");
+        assert_contain(block, "any(Null(self), Ptr2Ref::<T>(self)) | Failed");
         assert_not_contain(block, "[hazard] Alias |");
     }
     assert_function_result(&output, "custom_borrow", "UNSOUND");

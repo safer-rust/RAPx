@@ -3,7 +3,7 @@
 
 use std::mem::MaybeUninit;
 
-#[rapx::requires(Init(buf, u32, N))]
+#[rapx::requires(Init::<u32>(buf, N))]
 unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let _ = buf;
 }
@@ -11,8 +11,8 @@ unsafe fn require_initialized<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
 #[rapx::verify]
 pub fn initialize_while_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let mut i = 0;
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    #[rapx::loops::ensures(Init(buf, u32, N))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
+    #[rapx::loops::ensures(Init::<u32>(buf, N))]
     while i < N {
         buf[i].write(42);
         i += 1;
@@ -22,8 +22,8 @@ pub fn initialize_while_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]
 
 #[rapx::verify]
 pub fn initialize_range_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
-    #[rapx::loops::ensures(Init(buf, u32, N))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
+    #[rapx::loops::ensures(Init::<u32>(buf, N))]
     for i in 0..N {
         buf[i].write(42);
     }
@@ -32,7 +32,7 @@ pub fn initialize_range_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]
 
 #[rapx::verify]
 pub fn initialize_range_then_use_auto<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
     for i in 0..N {
         buf[i].write(42);
     }
@@ -42,7 +42,7 @@ pub fn initialize_range_then_use_auto<const N: usize>(buf: &mut [MaybeUninit<u32
 #[rapx::verify]
 pub fn initialize_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let mut range = 0..N;
-    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    #[rapx::loops::invariant(range.start <= N, Init::<u32>(buf, range.start))]
     while let Some(i) = range.next() {
         buf[i].write(42);
     }
@@ -52,7 +52,7 @@ pub fn initialize_range_manual<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) 
 #[rapx::verify]
 pub fn initialize_while_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let mut i = 0;
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
     while i < N {
         buf[i] = MaybeUninit::new(42);
         i += 1;
@@ -63,7 +63,7 @@ pub fn initialize_while_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) 
 #[rapx::verify]
 pub fn initialize_range_manual_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
     let mut range = 0..N;
-    #[rapx::loops::invariant(range.start <= N, Init(buf, u32, range.start))]
+    #[rapx::loops::invariant(range.start <= N, Init::<u32>(buf, range.start))]
     while let Some(i) = range.next() {
         buf[i] = MaybeUninit::new(42);
     }
@@ -72,7 +72,7 @@ pub fn initialize_range_manual_assign<const N: usize>(buf: &mut [MaybeUninit<u32
 
 #[rapx::verify]
 pub fn initialize_iter_mut_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in buf.iter_mut().enumerate() {
         *slot = MaybeUninit::new(42);
     }
@@ -81,7 +81,7 @@ pub fn initialize_iter_mut_assign<const N: usize>(buf: &mut [MaybeUninit<u32>; N
 
 #[rapx::verify]
 pub fn initialize_iter_mut_write_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in buf.iter_mut().enumerate() {
         slot.write(42);
     }
@@ -93,7 +93,7 @@ pub fn initialize_two_buffers<const N: usize>(
     buf: &mut [MaybeUninit<u32>; N],
     other: &mut [MaybeUninit<u32>; N],
 ) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i), Init(other, u32, i))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i), Init::<u32>(other, i))]
     for (i, slot) in buf.iter_mut().enumerate() {
         slot.write(42);
         other[i].write(43);
@@ -104,7 +104,7 @@ pub fn initialize_two_buffers<const N: usize>(
 
 #[rapx::verify]
 pub fn initialize_ptr_write<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in buf.iter_mut().enumerate() {
         unsafe { slot.as_mut_ptr().write(42) };
     }
@@ -117,7 +117,7 @@ fn write_one(ptr: *mut u32) {
 
 #[rapx::verify]
 pub fn initialize_ptr_wrapper<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in buf.iter_mut().enumerate() {
         write_one(slot.as_mut_ptr());
     }
@@ -149,7 +149,7 @@ impl<'a> Iterator for ForwardBranch<'a> {
 
 #[rapx::verify]
 pub fn initialize_branch_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in ForwardBranch(std::marker::PhantomData, buf.iter_mut()).enumerate() {
         slot.write(42);
     }
@@ -181,7 +181,7 @@ impl<'a> Iterator for Outer<'a> {
 
 #[rapx::verify]
 pub fn initialize_nested_iterator_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(_i <= N, Init(buf, u32, _i))]
+    #[rapx::loops::invariant(_i <= N, Init::<u32>(buf, _i))]
     for (_i, slot) in Outer(Guarded {
         enabled: true,
         iter: buf.iter_mut(),
@@ -225,7 +225,7 @@ pub fn initialize_nested_wrappers_then_use<const N: usize>(buf: &mut [MaybeUnini
     let iter = Layer13(Layer12(Layer11(Layer10(Layer9(Layer8(Layer7(Layer6(
         Layer5(Layer4(Layer3(Layer2(Forward(buf.iter_mut()))))),
     ))))))));
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
     for (i, slot) in iter.enumerate() {
         slot.write(42);
     }
@@ -275,7 +275,7 @@ impl<'a> Iterator for DeepCalls<'a> {
 
 #[rapx::verify]
 pub fn initialize_deep_calls_then_use<const N: usize>(buf: &mut [MaybeUninit<u32>; N]) {
-    #[rapx::loops::invariant(i <= N, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= N, Init::<u32>(buf, i))]
     for (i, slot) in DeepCalls(buf.iter_mut()).enumerate() {
         slot.write(42);
     }

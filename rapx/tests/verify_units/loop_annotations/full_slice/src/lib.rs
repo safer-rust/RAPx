@@ -3,13 +3,13 @@
 
 use std::mem::MaybeUninit;
 
-#[rapx::requires(Init(_buf, u32, _len))]
+#[rapx::requires(Init::<u32>(_buf, _len))]
 unsafe fn require_initialized_slice(_buf: &[MaybeUninit<u32>], _len: usize) {}
 
 #[rapx::verify]
 pub fn full_slice_iter_mut(buf: &mut [MaybeUninit<u32>]) {
     let len = buf.len();
-    #[rapx::loops::invariant(i <= len, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= len, Init::<u32>(buf, i))]
     for (i, slot) in buf.iter_mut().enumerate() {
         slot.write(42);
     }
@@ -48,7 +48,7 @@ slice_len_forward!(slice_len_13, slice_len_12);
 pub fn full_slice_deep_metadata(buf: &mut [MaybeUninit<u32>]) {
     let len = slice_len_13(buf);
     let mut i = 0;
-    #[rapx::loops::invariant(i <= len, Init(buf, u32, i))]
+    #[rapx::loops::invariant(i <= len, Init::<u32>(buf, i))]
     while i < len {
         buf[i] = MaybeUninit::new(42);
         i += 1;

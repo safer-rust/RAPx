@@ -1,7 +1,7 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
 
-#[rapx::requires(ValidTransmute(T, U))]
+#[rapx::requires(ValidTransmute::<T, U>())]
 unsafe fn expect_transmute<T, U>() {}
 
 #[rapx::verify]
@@ -29,7 +29,7 @@ pub fn invalid_bits() {
     unsafe { expect_transmute::<u8, bool>() }
 }
 
-#[rapx::requires(NoPadding(T))]
+#[rapx::requires(NoPadding::<T>())]
 unsafe fn expect_dense<T>() {}
 
 #[repr(C)]
@@ -45,7 +45,7 @@ pub fn nested_padding() {
     unsafe { expect_dense::<(Padded, u32)>() }
 }
 
-#[rapx::requires(Size([u16; 3], 6))]
+#[rapx::requires(Size::<[u16; 3]>(6))]
 unsafe fn expect_array_size() {}
 
 #[rapx::verify]
@@ -53,7 +53,7 @@ pub fn literal_array_size() {
     unsafe { expect_array_size() }
 }
 
-#[rapx::requires(Size([u16; 3], 0))]
+#[rapx::requires(Size::<[u16; 3]>(0))]
 unsafe fn expect_zero_size() {}
 
 #[rapx::verify]
@@ -61,7 +61,7 @@ pub fn wrong_array_size() {
     unsafe { expect_zero_size() }
 }
 
-#[rapx::requires(Size([T; N], 6))]
+#[rapx::requires(Size::<[T; N]>(6))]
 unsafe fn expect_generic_size<T, const N: usize>() {}
 
 #[rapx::verify]
@@ -81,7 +81,7 @@ struct WithTail<T: ?Sized> {
     tail: T,
 }
 
-#[rapx::requires(SubsliceTransmute([T], [u8]))]
+#[rapx::requires(SubsliceTransmute::<[T], [u8]>())]
 unsafe fn expect_split<T: ?Sized>() {}
 
 #[rapx::verify]

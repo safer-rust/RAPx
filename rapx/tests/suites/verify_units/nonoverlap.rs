@@ -51,8 +51,8 @@ fn nonoverlap_sound_02() {
     assert_function_result(&output, "sound_loop_ranges", "SOUND");
     assert_function_result(&output, "overlapping_loop_ranges", "UNKNOWN");
     let proof = extract_block_after(&output, "function: overlapping_loop_ranges");
-    assert_contain(proof, "first entry) NonOverlap(");
-    let (_, backedge) = proof.split_once("backedge) NonOverlap(").unwrap();
+    assert_contain(proof, "first entry) NonOverlap::<u16>(");
+    let (_, backedge) = proof.split_once("backedge) NonOverlap::<u16>(").unwrap();
     assert_contain(backedge, "NonOverlap | Unknown");
 }
 

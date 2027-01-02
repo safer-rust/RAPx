@@ -8,8 +8,8 @@
 /// `&[T]` (shared-xor-mut is violated).  The `Alias` hazard must be reported,
 /// not discharged by the "the function has a shared reference" heuristic.
 #[rapx::verify]
-#[rapx::requires(Init(p, T, 1))]
-#[rapx::requires(Align(p, T))]
+#[rapx::requires(Init::<T>(p, 1))]
+#[rapx::requires(Align::<T>(p))]
 pub unsafe fn unsound_independent_mut_ptr_aliases_shared<'a, T>(
     self_: &'a [T],
     p: *mut T,

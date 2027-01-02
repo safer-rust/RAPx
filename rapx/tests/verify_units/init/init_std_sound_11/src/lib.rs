@@ -51,10 +51,10 @@ pub fn sound_copy_bytes_into_integers(s: &mut [u32], src: &[u8]) {
 
 // SOUND: `y` does not overlap the byte behind `x`.
 #[rapx::verify]
-#[rapx::requires(ValidPtr(x, u8))]
-#[rapx::requires(ValidPtr(y, bool))]
-#[rapx::requires(Init(y, bool))]
-#[rapx::requires(NonOverlap(x, y, u8, 1))]
+#[rapx::requires(ValidPtr::<u8>(x))]
+#[rapx::requires(ValidPtr::<bool>(y))]
+#[rapx::requires(Init::<bool>(y))]
+#[rapx::requires(NonOverlap::<u8>(x, y, 1))]
 pub unsafe fn sound_write_byte_next_to_pointer(x: *mut u8, y: *mut bool) -> bool {
     unsafe {
         x.write(2);
@@ -69,9 +69,9 @@ fn swap_chunk(x: &mut MaybeUninit<[u8; 2]>, y: &mut MaybeUninit<[u8; 2]>) {
     *y = a;
 }
 
-#[rapx::requires(ValidPtr(x, u8, 4))]
-#[rapx::requires(ValidPtr(y, u8, 4))]
-#[rapx::requires(NonOverlap(x, y, u8, 4))]
+#[rapx::requires(ValidPtr::<u8>(x, 4))]
+#[rapx::requires(ValidPtr::<u8>(y, 4))]
+#[rapx::requires(NonOverlap::<u8>(x, y, 4))]
 unsafe fn swap_two_chunks(x: *mut u8, y: *mut u8) {
     unsafe {
         swap_chunk(&mut *x.cast(), &mut *y.cast());

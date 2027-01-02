@@ -4,9 +4,9 @@
 
 /// UNSOUND: a shared slice from `*const` is written through a safe cast to `*mut`.
 #[rapx::requires(NonNull(ptr))]
-#[rapx::requires(ValidPtr(ptr, u32, len))]
-#[rapx::requires(Align(ptr, u32))]
-#[rapx::requires(Init(ptr, u32, len))]
+#[rapx::requires(ValidPtr::<u32>(ptr, len))]
+#[rapx::requires(Align::<u32>(ptr))]
+#[rapx::requires(Init::<u32>(ptr, len))]
 #[rapx::requires(Owning(ptr))]
 #[rapx::requires(ValidNum(size_of(u32) * len <= isize::MAX))]
 #[rapx::verify]

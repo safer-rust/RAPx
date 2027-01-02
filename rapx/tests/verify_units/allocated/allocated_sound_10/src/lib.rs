@@ -4,7 +4,7 @@
 
 pub struct Wrapper<T>(pub T);
 
-#[rapx::requires(Allocated(_ptr, U, 1), kind = "precond")]
+#[rapx::requires(Allocated::<U>(_ptr, 1), kind = "precond")]
 unsafe fn require_allocated_u<U>(_ptr: *const U) {}
 
 // SOUND: `Box::new` allocates a whole `Wrapper<T>`, whose size is symbolic here.

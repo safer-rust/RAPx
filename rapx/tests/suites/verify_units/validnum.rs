@@ -116,8 +116,8 @@ fn vec_set_len_capacity() {
 
     assert_function_result(&output, "rebuild_with_raw_parts", "UNSOUND");
     let block = extract_block_after(&output, "function: rebuild_with_raw_parts");
-    assert_contain(block, "Allocated(ptr, T, length) | Failed");
-    assert_contain(block, "Allocated(ptr, T, capacity) | Proved");
+    assert_contain(block, "Allocated::<T>(ptr, length) | Failed");
+    assert_contain(block, "Allocated::<T>(ptr, capacity) | Proved");
     assert_contain(block, "InBound | Failed");
 }
 

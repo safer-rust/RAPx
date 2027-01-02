@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(_ptr, T, 1), kind = "precond")]
+#[rapx::requires(InBound::<T>(_ptr, 1), kind = "precond")]
 unsafe fn require_get_unchecked_like<T>(_ptr: *const T) {}
 
 // UNSOUND: the guard checks `other`, but the unsafe access uses `index`.

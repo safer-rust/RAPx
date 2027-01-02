@@ -252,11 +252,11 @@ fn variant_and_resource_contracts() {
         ("unknown_fd", "UNKNOWN", "Opened | Unknown"),
         ("missing_pointee", "UNSOUND", "Pinned | Failed"),
         ("unknown_pin", "UNKNOWN", "Pinned | Unknown"),
-        ("met_option", "SOUND", "any(Size(T, 1): Option, Unreachable()) | Proved"),
-        ("unmet_option", "UNSOUND", "any(Size(T, 1): Option, Unreachable()) | Failed"),
-        ("size_suffices", "SOUND", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Proved"),
-        ("copy_suffices", "SOUND", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Proved"),
-        ("neither_suffices", "UNKNOWN", "any(Size(T, 0): Option, Trait(T, Copy): Option) | Unknown"),
+        ("met_option", "SOUND", "any(Size::<T>(1): Option, Unreachable()) | Proved"),
+        ("unmet_option", "UNSOUND", "any(Size::<T>(1): Option, Unreachable()) | Failed"),
+        ("size_suffices", "SOUND", "any(Size::<T>(0): Option, Trait::<T>(Copy): Option) | Proved"),
+        ("copy_suffices", "SOUND", "any(Size::<T>(0): Option, Trait::<T>(Copy): Option) | Proved"),
+        ("neither_suffices", "UNKNOWN", "any(Size::<T>(0): Option, Trait::<T>(Copy): Option) | Unknown"),
         ("mutation_hazard", "UNKNOWN", "[hazard] ValidString | Unknown"),
     ] {
         assert_function_result(&output, name, result);

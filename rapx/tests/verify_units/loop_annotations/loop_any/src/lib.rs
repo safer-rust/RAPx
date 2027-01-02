@@ -71,7 +71,7 @@ impl<T: Copy> Chain<T> {
         unsafe {
             #[rapx::loops::invariant::any(
                 Null(current),
-                (Align(current), ValidPtr(current, _, 2), Typed(current), Owning(current))
+                (Align(current), ValidPtr::<_>(current, 2), Typed(current), Owning(current))
             )]
             while !current.is_null() {
                 let next = (*current).next;

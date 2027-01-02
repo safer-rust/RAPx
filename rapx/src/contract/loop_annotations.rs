@@ -355,7 +355,7 @@ fn resolve_head<'hir>(
     expr: &rustc_hir::Expr<'hir>,
 ) -> Result<LoopHead<'hir>, String> {
     // Extract the source pattern from the desugared `Some(pattern) => body`.
-    // A clause about an outer binding, e.g. Init(buf, u32, N), needs no index.
+    // A clause about an outer binding, e.g. Init::<u32>(buf, N), needs no index.
     let for_loop = match expr.kind {
         ExprKind::Loop(_, _, LoopSource::While | LoopSource::Loop, _)
             if !expr.span.from_expansion() =>

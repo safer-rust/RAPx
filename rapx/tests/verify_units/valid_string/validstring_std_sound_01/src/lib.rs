@@ -9,7 +9,7 @@ pub fn sound_valid_utf8_literal() -> usize {
     s.len()
 }
 
-#[rapx::requires(ValidString(ptr, u8, len))]
+#[rapx::requires(ValidString::<u8>(ptr, len))]
 unsafe fn require_utf8(ptr: *const u8, len: usize) { let _ = (ptr, len); }
 
 // SOUND: only the valid suffix is passed to the UTF-8 contract.

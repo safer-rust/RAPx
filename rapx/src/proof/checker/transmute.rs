@@ -77,7 +77,7 @@ impl PropertyChecker {
         };
         let src = vm_state.instantiate_callsite_ty(query, args.from);
         let dst = vm_state.instantiate_callsite_ty(query, args.to);
-        // A `SubsliceTransmute([T], [U])` contract declared by the caller licenses
+        // A `SubsliceTransmute::<[T], [U]>()` contract declared by the caller licenses
         // the receiver slice's data allocation to be re-interpreted as `U`.  The
         // license is anchored to that allocation (`subslice_transmute_to`), so find
         // it through the receiver's provenance.

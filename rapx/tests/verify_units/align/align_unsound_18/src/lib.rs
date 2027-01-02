@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(Align(_ptr, T), kind = "precond")]
+#[rapx::requires(Align::<T>(_ptr), kind = "precond")]
 unsafe fn require_align<T>(_ptr: *const T) {}
 
 // UNSOUND: `&[u8]` is only 1-byte aligned, while an unconstrained `T` may
@@ -17,7 +17,7 @@ pub fn unsound_unbounded_generic_cross_cast<T>(data: &[u8]) {
     }
 }
 
-#[rapx::requires(Align(_ptr, u64), kind = "precond")]
+#[rapx::requires(Align::<u64>(_ptr), kind = "precond")]
 unsafe fn require_u64_alignment(_ptr: *const u64) {}
 
 #[rapx::verify]
@@ -26,7 +26,7 @@ pub fn unsound_vec_u8_buffer_alignment() {
     unsafe { require_u64_alignment(bytes.as_mut_ptr().cast::<u64>()) }
 }
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_u32_alignment(_ptr: *const u32) {}
 
 #[inline(never)]

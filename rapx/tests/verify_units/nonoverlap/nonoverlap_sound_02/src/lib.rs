@@ -29,13 +29,13 @@ pub fn sound_symbolic_disjoint_copy(data: &mut [u32; 4], n: usize) {
     }
 }
 
-#[rapx::invariant(NonOverlap(first, second.unwrap_if_some(), u16, 1))]
+#[rapx::invariant(NonOverlap::<u16>(first, second.unwrap_if_some(), 1))]
 pub struct PointerPair {
     first: *const u8,
     second: Option<NonNull<u8>>,
 }
 
-#[rapx::requires(NonOverlap(pair.first, pair.second.unwrap_if_some(), u16, bytes / 2))]
+#[rapx::requires(NonOverlap::<u16>(pair.first, pair.second.unwrap_if_some(), bytes / 2))]
 unsafe fn check_ranges(pair: &PointerPair, bytes: usize) {
     let _ = (pair, bytes);
 }
@@ -70,13 +70,13 @@ impl PointerPair {
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(first, second, u16, 1))]
+#[rapx::requires(NonOverlap::<u16>(first, second, 1))]
 pub unsafe fn sound_loop_ranges(
     first: *const u8,
     second: *const u8,
     mut rounds: usize,
 ) -> (*const u8, *const u8) {
-    #[rapx::loops::invariant(NonOverlap(first, second, u16, 1))]
+    #[rapx::loops::invariant(NonOverlap::<u16>(first, second, 1))]
     while rounds > 0 {
         rounds -= 1;
     }
@@ -84,13 +84,13 @@ pub unsafe fn sound_loop_ranges(
 }
 
 #[rapx::verify]
-#[rapx::requires(NonOverlap(first, second, u16, 1))]
+#[rapx::requires(NonOverlap::<u16>(first, second, 1))]
 pub unsafe fn overlapping_loop_ranges(
     first: *const u8,
     mut second: *const u8,
     mut rounds: usize,
 ) -> (*const u8, *const u8) {
-    #[rapx::loops::invariant(NonOverlap(first, second, u16, 1))]
+    #[rapx::loops::invariant(NonOverlap::<u16>(first, second, 1))]
     while rounds > 0 {
         second = first;
         rounds -= 1;

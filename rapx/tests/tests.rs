@@ -198,7 +198,7 @@ fn assert_property_failed(block: &str, property: &str, function: &str) {
     let matches_plain = block.contains(&format!("{property} | Failed"))
         || block.contains(&format!("{property} | Unknown"));
     let matches_with_args = block.lines().any(|line| {
-        line.contains(&format!("{property}("))
+        (line.contains(&format!("{property}(")) || line.contains(&format!("{property}::<")))
             && (line.contains(" | Failed") || line.contains(" | Unknown"))
     });
     assert!(
@@ -241,7 +241,8 @@ fn assert_unproved_exclusive_with_result(
             if prefix.contains("[hazard]") || prefix.contains("[option]") {
                 continue;
             }
-            let name = prefix.split_once('(').map_or(prefix, |(name, _)| name);
+            let head = prefix.split_once('(').map_or(prefix, |(name, _)| name);
+            let name = head.split_once("::<").map_or(head, |(name, _)| name);
             let prop = name.split_whitespace().last().unwrap_or("");
             if !prop.is_empty() && prop != "Unknown" {
                 actual.push(prop);

@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code, unused_assignments)]
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_align_u32(_ptr: *const u32) {}
 
 // UNSOUND: repeated SCC iterations can overwrite selected as A/U/A/U.

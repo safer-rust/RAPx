@@ -109,7 +109,7 @@ pub fn custom_borrow(x: &mut u32) -> u32 {
 }
 
 unsafe extern "C" {
-    #[rapx::requires(Ptr2Ref(p, u32))]
+    #[rapx::requires(Ptr2Ref::<u32>(p))]
     fn opaque_borrow(p: *const u32);
 }
 

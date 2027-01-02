@@ -8,7 +8,7 @@ pub struct Packed {
     value: u32,
 }
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_align_u32(_ptr: *const u32) {}
 
 #[rapx::verify]

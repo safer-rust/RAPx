@@ -51,14 +51,14 @@ pub fn sound_read_owned(s: Slot) -> i32 {
 
 // SOUND: `p` is read only when it is not null.
 #[rapx::verify]
-#[rapx::requires::any(Null(p), (Align(p), ValidPtr(p), Typed(p), Init(p, i32, 1)))]
+#[rapx::requires::any(Null(p), (Align(p), ValidPtr(p), Typed(p), Init::<i32>(p, 1)))]
 pub unsafe fn sound_read_argument(p: *const i32) -> i32 {
     if p.is_null() { 0 } else { unsafe { *p } }
 }
 
 // SOUND: `p` is read only when `T` is not zero-sized.
 #[rapx::verify]
-#[rapx::requires::any(Size(T, 0), (Align(p, i32), ValidPtr(p, i32, 1), Typed(p, i32), Init(p, i32, 1)))]
+#[rapx::requires::any(Size::<T>(0), (Align::<i32>(p), ValidPtr::<i32>(p, 1), Typed::<i32>(p), Init::<i32>(p, 1)))]
 pub unsafe fn sound_read_unless_zero_sized<T>(p: *const i32) -> i32 {
     if size_of::<T>() == 0 { 0 } else { unsafe { *p } }
 }
@@ -101,7 +101,7 @@ pub fn sound_read_second_from_helper(list: &List) -> i32 {
 #[rapx::requires(Align(node))]
 #[rapx::requires(ValidPtr(node))]
 #[rapx::requires(Typed(node))]
-#[rapx::requires(Init(node, Node, 1))]
+#[rapx::requires(Init::<Node>(node, 1))]
 unsafe fn next_from_large_function(node: *const Node, k: i32) -> *mut Node {
     let _small = k == 0 || k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 6 || k == 7 || k == 8 ||
         k == 9 || k == 10 || k == 11 || k == 12 || k == 13 || k == 14 || k == 15 || k == 16 || k == 17 ||
@@ -115,7 +115,7 @@ unsafe fn next_from_large_function(node: *const Node, k: i32) -> *mut Node {
 #[rapx::requires(Align(node))]
 #[rapx::requires(ValidPtr(node))]
 #[rapx::requires(Typed(node))]
-#[rapx::requires(Init(node, Node, 1))]
+#[rapx::requires(Init::<Node>(node, 1))]
 pub unsafe fn sound_read_from_large_function(node: *const Node, k: i32) -> i32 {
     let next = unsafe { next_from_large_function(node, k) };
     if next.is_null() { 0 } else { unsafe { (*next).value } }

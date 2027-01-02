@@ -12,7 +12,7 @@ use crate::vm::state::VmExecutor;
 use super::PropertyChecker;
 
 impl PropertyChecker {
-    /// `ContainNoType(T, bad1, bad2, ...)`: `T` must not structurally contain any of
+    /// `ContainNoType::<T>(bad1, bad2, ...)`: `T` must not structurally contain any of
     /// the named negative types.
     pub(super) fn check_contain_no_type<'tcx>(
         &self,
@@ -27,7 +27,7 @@ impl PropertyChecker {
         contain_no_type_check(vm_state.tcx, args.t, &negatives, query.caller, false)
     }
 
-    /// `NoRawPtr(T)`: `T` must have no raw pointers.
+    /// `NoRawPtr::<T>()`: `T` must have no raw pointers.
     pub(super) fn check_no_raw_ptr<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -41,7 +41,7 @@ impl PropertyChecker {
         no_raw_ptr_check(vm_state.tcx, ty, query.caller, false)
     }
 
-    /// `NoInternalMut(T)`: `T` must have no interior mutation through raw pointers.
+    /// `NoInternalMut::<T>()`: `T` must have no interior mutation through raw pointers.
     pub(super) fn check_no_internal_mut<'tcx>(
         &self,
         vm_state: &VmExecutor<'tcx>,
@@ -55,7 +55,7 @@ impl PropertyChecker {
         no_internal_mut_check(vm_state.tcx, ty)
     }
 
-    /// `UniInternalMut(T)`: `T`'s interior mutation must be unique (exclusive
+    /// `UniInternalMut::<T>()`: `T`'s interior mutation must be unique (exclusive
     /// owner, no aliasing `Clone`).
     pub(super) fn check_uni_internal_mut<'tcx>(
         &self,
@@ -71,7 +71,7 @@ impl PropertyChecker {
         uni_internal_mut_check(vm_state.tcx, ty)
     }
 
-    /// `AtomicUpdate(T)`: `T`'s raw-pointer updates are guarded by a
+    /// `AtomicUpdate::<T>()`: `T`'s raw-pointer updates are guarded by a
     /// synchronization primitive (`Mutex`/`RwLock`) or performed atomically
     /// (`Atomic*`).
     pub(super) fn check_atomic_update<'tcx>(
@@ -87,7 +87,7 @@ impl PropertyChecker {
         atomic_update_check(vm_state.tcx, ty, query.caller, false)
     }
 
-    /// `RefSend(T)`: every interior-mutability (`UnsafeCell`) / raw-pointer
+    /// `RefSend::<T>()`: every interior-mutability (`UnsafeCell`) / raw-pointer
     /// field of `T` must be guarded by a synchronization primitive.
     pub(super) fn check_ref_send<'tcx>(
         &self,

@@ -7,9 +7,9 @@ use std::slice;
 
 /// UNSOUND: `*const u16` → `from_raw_parts_mut` → `&mut [u8]`, missing Alias hazard.
 #[rapx::requires(NonNull(ptr))]
-#[rapx::requires(ValidPtr(ptr, u8, 2))]
-#[rapx::requires(Align(ptr, u8))]
-#[rapx::requires(Init(ptr, u8, 2))]
+#[rapx::requires(ValidPtr::<u8>(ptr, 2))]
+#[rapx::requires(Align::<u8>(ptr))]
+#[rapx::requires(Init::<u8>(ptr, 2))]
 #[rapx::requires(Alive(ptr, 'a))]
 #[rapx::requires(Owning(ptr))]
 #[rapx::verify]

@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(ValidPtr(_ptr, u32, _len), kind = "precond")]
+#[rapx::requires(ValidPtr::<u32>(_ptr, _len), kind = "precond")]
 unsafe fn require_valid_ptr_u32(_ptr: *const u32, _len: usize) {}
 
 // UNSOUND: the requested length is one element larger than the allocation.

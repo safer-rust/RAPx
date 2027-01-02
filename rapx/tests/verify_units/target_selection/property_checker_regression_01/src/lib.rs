@@ -2,10 +2,10 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(InBound(p, u8, 2))]
+#[rapx::requires(InBound::<u8>(p, 2))]
 unsafe fn needs_two_ref(p: &u8) {}
 
-#[rapx::requires(Allocated(p, u8, 2))]
+#[rapx::requires(Allocated::<u8>(p, 2))]
 unsafe fn needs_two_alloc(p: *const u8) {}
 
 #[rapx::requires(Owning(p))]
@@ -108,10 +108,10 @@ pub fn unknown_is_empty(s: &[u8]) {
 
 // External CString buffers have an unknown extent in the VM. The legacy
 // unbounded sentinel must not prove either of these range requirements.
-#[rapx::requires(InBound(p, i8, 2))]
+#[rapx::requires(InBound::<i8>(p, 2))]
 unsafe fn needs_two_external_inbound(p: *const i8) {}
 
-#[rapx::requires(Allocated(p, i8, 2))]
+#[rapx::requires(Allocated::<i8>(p, 2))]
 unsafe fn needs_two_external_allocated(p: *const i8) {}
 
 #[rapx::verify]
@@ -124,10 +124,10 @@ pub fn unknown_external_allocated(data: std::ffi::CString) {
     unsafe { needs_two_external_allocated(data.as_ptr()) }
 }
 
-#[rapx::requires(Allocated(p, u8, 3))]
+#[rapx::requires(Allocated::<u8>(p, 3))]
 unsafe fn needs_three_alloc(p: *const u8) {}
 
-#[rapx::invariant(Allocated(ptr, u8, 2))]
+#[rapx::invariant(Allocated::<u8>(ptr, 2))]
 pub struct TwoByteBuffer {
     ptr: std::ptr::NonNull<u8>,
 }

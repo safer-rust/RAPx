@@ -2,7 +2,7 @@
 #![register_tool(rapx)]
 #![allow(dead_code)]
 
-#[rapx::requires(Allocated(_ptr, u32, 2), kind = "precond")]
+#[rapx::requires(Allocated::<u32>(_ptr, 2), kind = "precond")]
 unsafe fn require_two_allocated_u32(_ptr: *const u32) {}
 
 // UNSOUND: only one element is backed, but the precondition asks for two.
@@ -18,7 +18,7 @@ pub fn unsound_slice_too_short_for_requested_len() {
 
 use core::mem::MaybeUninit;
 
-#[rapx::requires(Allocated(p, T, 2))]
+#[rapx::requires(Allocated::<T>(p, 2))]
 unsafe fn require_two<T>(p: *const T) {}
 
 #[rapx::verify]
@@ -42,13 +42,13 @@ pub fn second_uninit_slot(slots: &[MaybeUninit<u32>; 2]) {
 }
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u32, 1))]
+#[rapx::requires(Allocated::<u32>(p, 1))]
 pub unsafe fn one_external_slot(p: *const u32) {
     unsafe { require_two_allocated_u32(p) }
 }
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u32, 2))]
+#[rapx::requires(Allocated::<u32>(p, 2))]
 pub unsafe fn two_external_slots(p: *const u32) {
     unsafe { require_two_allocated_u32(p) }
 }

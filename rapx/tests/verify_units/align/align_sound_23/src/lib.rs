@@ -4,7 +4,7 @@
 
 pub struct Zst;
 
-#[rapx::requires(Align(_ptr, Zst), kind = "precond")]
+#[rapx::requires(Align::<Zst>(_ptr), kind = "precond")]
 unsafe fn require_zst_align(_ptr: *const Zst) {}
 
 #[rapx::verify]

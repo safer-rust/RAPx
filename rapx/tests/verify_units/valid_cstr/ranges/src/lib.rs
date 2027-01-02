@@ -71,7 +71,7 @@ pub unsafe fn changed_length(p: *const u8) {
 }
 
 #[rapx::verify]
-#[rapx::requires(Allocated(p, u8, 2))]
+#[rapx::requires(Allocated::<u8>(p, 2))]
 #[rapx::requires(ValidCString(p, 2))]
 pub unsafe fn overwritten(p: *mut u8) {
     unsafe {
@@ -114,7 +114,7 @@ pub unsafe fn includes_terminator(p: *const u8) {
 
 #[rapx::verify]
 #[rapx::requires(ValidCString(p, 3))]
-#[rapx::requires(InBound(p, u8, 3))]
+#[rapx::requires(InBound::<u8>(p, 3))]
 pub unsafe fn terminated_suffix(p: *const u8) {
     unsafe { expect_pair(p.add(1)) }
 }

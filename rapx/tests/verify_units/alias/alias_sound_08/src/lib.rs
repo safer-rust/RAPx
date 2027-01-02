@@ -5,10 +5,10 @@
 use std::marker::PhantomData;
 
 #[rapx::invariant(NonNull(ptr))]
-#[rapx::invariant(Allocated(ptr, u32, 1))]
-#[rapx::invariant(InBound(ptr, u32, 1))]
-#[rapx::invariant(Align(ptr, u32))]
-#[rapx::invariant(Init(ptr, u32, 1))]
+#[rapx::invariant(Allocated::<u32>(ptr, 1))]
+#[rapx::invariant(InBound::<u32>(ptr, 1))]
+#[rapx::invariant(Align::<u32>(ptr))]
+#[rapx::invariant(Init::<u32>(ptr, 1))]
 #[rapx::invariant(Alive(ptr, 'a))]
 pub struct ReadOnlySlot<'a> {
     ptr: *const u32,

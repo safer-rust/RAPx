@@ -13,7 +13,7 @@ fn buffer_pointer<T>(buffer: &mut MaybeUninit<T>) -> *mut T {
     (&raw mut *buffer).cast()
 }
 
-#[rapx::requires(InBound(base, T, index))]
+#[rapx::requires(InBound::<T>(base, index))]
 unsafe fn slot_pointer<T>(base: *mut T, index: usize) -> *mut T {
     unsafe { base.add(index) }
 }
@@ -28,7 +28,7 @@ pub unsafe fn shared_references<'a, const N: usize>(
     let mut result = MaybeUninit::<[&u32; N]>::uninit();
     let result_ptr = buffer_pointer(&mut result);
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &u32, i))]
+    #[rapx::loops::invariant(Init::<&u32>(result, i))]
     for i in 0..N {
         unsafe {
             let index = *indices.get_unchecked(i);
@@ -51,7 +51,7 @@ pub unsafe fn escaping_references<const N: usize>(
     let mut result = MaybeUninit::<[&'static u32; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &u32, i))]
+    #[rapx::loops::invariant(Init::<&u32>(result, i))]
     for i in 0..N {
         unsafe {
             let index = *indices.get_unchecked(i);
@@ -74,7 +74,7 @@ pub unsafe fn duplicate_references<'a, const N: usize>(
     let mut result = MaybeUninit::<[&mut u32; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &mut u32, i))]
+    #[rapx::loops::invariant(Init::<&mut u32>(result, i))]
     for i in 0..N {
         unsafe {
             let index = *indices.get_unchecked(i);
@@ -98,7 +98,7 @@ pub unsafe fn unique_references<'a, const N: usize>(
     let mut result = MaybeUninit::<[&mut u32; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &mut u32, i))]
+    #[rapx::loops::invariant(Init::<&mut u32>(result, i))]
     for i in 0..N {
         unsafe {
             let index = *indices.get_unchecked(i);
@@ -144,7 +144,7 @@ where
     let mut result = MaybeUninit::<[&mut I::Output; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &mut I::Output, i))]
+    #[rapx::loops::invariant(Init::<&mut I::Output>(result, i))]
     for i in 0..N {
         unsafe {
             let index = indices.get_unchecked(i).clone();
@@ -186,7 +186,7 @@ where
     let mut result = MaybeUninit::<[&mut I::Output; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &mut I::Output, i))]
+    #[rapx::loops::invariant(Init::<&mut I::Output>(result, i))]
     for i in 0..N {
         unsafe {
             let index = indices.get_unchecked(0).clone();
@@ -203,10 +203,10 @@ where
 pub unsafe trait Project<T> {
     type Part: ?Sized;
     #[rapx::requires(InBound(slice, self))]
-    #[rapx::requires(Allocated(slice, [T], 1))]
+    #[rapx::requires(Allocated::<[T]>(slice, 1))]
     #[rapx::ensures(SliceOffset(return, slice, self))]
-    #[rapx::ensures(InBound(return, Self::Part))]
-    #[rapx::ensures(Ptr2Ref(return, Self::Part) if Ptr2Ref(slice, [T]))]
+    #[rapx::ensures(InBound::<Self::Part>(return))]
+    #[rapx::ensures(Ptr2Ref::<Self::Part>(return) if Ptr2Ref::<[T]>(slice))]
     unsafe fn project(self, slice: *mut [T]) -> *mut Self::Part;
 }
 unsafe impl<T, I: SliceIndex<[T]>> Project<T> for I {
@@ -230,7 +230,7 @@ where
     let mut result = MaybeUninit::<[&mut I::Part; N]>::uninit();
     let result_ptr = result.as_mut_ptr();
     #[rapx::loops::invariant(i <= N)]
-    #[rapx::loops::invariant(Init(result, &mut I::Part, i))]
+    #[rapx::loops::invariant(Init::<&mut I::Part>(result, i))]
     for i in 0..N {
         unsafe {
             let index = indices.get_unchecked(i).clone();

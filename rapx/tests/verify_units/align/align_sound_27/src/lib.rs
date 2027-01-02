@@ -3,7 +3,7 @@
 
 use std::mem::{align_of, size_of};
 
-#[rapx::requires(Align(_ptr, T), kind = "precond")]
+#[rapx::requires(Align::<T>(_ptr), kind = "precond")]
 unsafe fn require_align<T>(_ptr: *const T) {}
 
 #[rapx::verify]

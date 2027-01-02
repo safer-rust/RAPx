@@ -8,7 +8,7 @@ pub enum Selector {
     Second,
 }
 
-#[rapx::requires(Align(_ptr, u32), kind = "precond")]
+#[rapx::requires(Align::<u32>(_ptr), kind = "precond")]
 unsafe fn require_align_arg0(_ptr: *const u32) {}
 
 // UNSOUND: a related SCC path can overwrite the guarded pointer with `base + 1`.
