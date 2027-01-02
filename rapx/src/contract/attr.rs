@@ -510,7 +510,7 @@ pub(crate) fn struct_invariants<'tcx>(
     collected
 }
 
-/// Bind `Alive(p, 'a)` region idents in a contract to `Region`s, resolving `'a`
+/// Bind `Alive::<'a>(p)` region idents in a contract to `Region`s, resolving `'a`
 /// against `def_id` (the item that declares `'a`: the struct for its
 /// invariants, the function for its `requires`).
 pub(crate) fn bind_alive_regions<'tcx>(

@@ -3,7 +3,7 @@
 
 use std::marker::PhantomData;
 
-#[rapx::invariant(Alive(ptr, 'a))]
+#[rapx::invariant(Alive::<'a>(ptr))]
 pub struct Slot<'a> {
     ptr: *const u32,
     marker: PhantomData<&'a u32>,

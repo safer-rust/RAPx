@@ -20,8 +20,8 @@ fn alive_sound_03() {
     assert_contain(&output, "Alive | Proved");
 }
 
-// A caller holding `Alive(ptr, 'a)` that calls a callee requiring
-// `Alive(ptr, 'b)` with `'a: 'b` is a lifetime narrowing: the longer `'a`
+// A caller holding `Alive::<'a>(ptr)` that calls a callee requiring
+// `Alive::<'b>(ptr)` with `'a: 'b` is a lifetime narrowing: the longer `'a`
 // assumption covers the shorter `'b` demand, so `Alive` is proved.
 #[test]
 fn alive_sound_04() {
@@ -141,8 +141,8 @@ fn alive_unsound_10() {
     assert_function_result(&output, "unsound_stored_ref", "UNKNOWN");
 }
 
-// A caller with `Alive(ptr, 'a)` calling a callee that requires
-// `Alive(ptr, 'static)` is a lifetime widening — the returned reference claims
+// A caller with `Alive::<'a>(ptr)` calling a callee that requires
+// `Alive::<'static>(ptr)` is a lifetime widening — the returned reference claims
 // a longer region than the source guarantees. `Alive` fails with no
 // use-after-free (the memory is never freed).
 #[test]

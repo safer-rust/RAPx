@@ -10,7 +10,7 @@ use std::slice;
 #[rapx::requires(ValidPtr::<u8>(ptr, 2))]
 #[rapx::requires(Align::<u8>(ptr))]
 #[rapx::requires(Init::<u8>(ptr, 2))]
-#[rapx::requires(Alive(ptr, 'a))]
+#[rapx::requires(Alive::<'a>(ptr))]
 #[rapx::requires(Owning(ptr))]
 #[rapx::verify]
 pub unsafe fn as_bytes_mut_unsound<'a>(ptr: *const u16) -> &'a mut [u8] {

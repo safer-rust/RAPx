@@ -10,7 +10,7 @@ use std::slice;
 #[rapx::requires(NonNull(ptr))]
 #[rapx::requires(ValidPtr::<u8>(ptr, len * 2))]
 #[rapx::requires(Init::<u8>(ptr, len * 2))]
-#[rapx::requires(Alive(ptr, 'a))]
+#[rapx::requires(Alive::<'a>(ptr))]
 #[rapx::requires(Owning(ptr))]
 pub unsafe fn as_bytes_mut_ptr_len_missing_alias<'a>(
     ptr: *mut u16,

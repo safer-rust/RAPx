@@ -36,7 +36,7 @@ fn unknown_fd() {
     unsafe { needs_open(3) }
 }
 
-#[rapx::requires(Pinned(ptr, 'a))]
+#[rapx::requires(Pinned::<'a>(ptr))]
 unsafe fn needs_pin<'a>(ptr: *const u8) {}
 
 #[rapx::verify]

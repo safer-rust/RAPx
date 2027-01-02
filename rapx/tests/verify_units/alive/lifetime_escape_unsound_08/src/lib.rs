@@ -55,7 +55,7 @@ fn wrap<T>(value: T) -> Option<T> {
 #[rapx::invariant(Allocated::<u32>(ptr, 1))]
 #[rapx::invariant(InBound::<u32>(ptr, 1))]
 #[rapx::invariant(Init::<u32>(ptr, 1))]
-#[rapx::invariant(Alive(ptr, 'a))]
+#[rapx::invariant(Alive::<'a>(ptr))]
 pub struct Cursor<'a> {
     ptr: *const u32,
     _marker: PhantomData<&'a u32>,

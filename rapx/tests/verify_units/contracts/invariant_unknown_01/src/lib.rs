@@ -1,7 +1,7 @@
 #![feature(register_tool)]
 #![register_tool(rapx)]
 
-#[rapx::invariant(Pinned(ptr, tag))]
+#[rapx::invariant(Pinned::<'tag>(ptr))]
 pub struct Holder {
     ptr: *const u8,
 }

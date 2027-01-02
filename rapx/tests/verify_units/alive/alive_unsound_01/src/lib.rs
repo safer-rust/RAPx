@@ -26,7 +26,7 @@ impl<'a, T> DangerousAliaser<'a, T> {
     // UNSOUND: `&self` has no lifetime binding — its anonymous borrow
     // lifetime is independent of struct param `'a`.  The struct's `'a`
     // only binds the struct itself and its fields together, not `&self`.
-    // Therefore `Alive(ptr, 'a')` cannot be proved: `'a` is unbounded at
+    // Therefore `Alive::<'a>(ptr)` cannot be proved: `'a` is unbounded at
     // the call site, and the verifier cannot guarantee the allocation
     // outlives an unconstrained lifetime.
     #[rapx::verify]

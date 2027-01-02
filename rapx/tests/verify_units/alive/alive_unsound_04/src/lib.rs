@@ -14,7 +14,7 @@ pub struct Holder {
 #[rapx::requires(ValidPtr::<i32>(ptr, 1))]
 #[rapx::requires(Align::<i32>(ptr))]
 #[rapx::requires(Init::<i32>(ptr, 1))]
-#[rapx::requires(Alive(ptr, 'a))]
+#[rapx::requires(Alive::<'a>(ptr))]
 #[rapx::requires(Alias(ptr))]
 pub unsafe fn as_ref_mut<'a>(ptr: *mut i32) -> &'a mut i32 {
     unsafe { &mut *ptr }

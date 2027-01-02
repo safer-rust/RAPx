@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 #[rapx::invariant(InBound::<u32>(ptr, 1))]
 #[rapx::invariant(Align::<u32>(ptr))]
 #[rapx::invariant(Init::<u32>(ptr, 1))]
-#[rapx::invariant(Alive(ptr, 'a))]
+#[rapx::invariant(Alive::<'a>(ptr))]
 pub struct ReadOnlySlot<'a> {
     ptr: *const u32,
     _marker: PhantomData<&'a u32>,

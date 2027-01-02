@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 #[rapx::invariant(Allocated::<u32>(ptr, 1))]
 #[rapx::invariant(InBound::<u32>(ptr, 1))]
 #[rapx::invariant(Init::<u32>(ptr, 1))]
-#[rapx::invariant(Alive(ptr, 'a))]
+#[rapx::invariant(Alive::<'a>(ptr))]
 pub struct Cursor<'a> {
     ptr: *const u32,
     _marker: PhantomData<&'a u32>,
@@ -17,7 +17,7 @@ pub struct Cursor<'a> {
 #[rapx::requires(Allocated::<u32>(ptr, 1))]
 #[rapx::requires(InBound::<u32>(ptr, 1))]
 #[rapx::requires(Init::<u32>(ptr, 1))]
-#[rapx::requires(Alive(ptr, 'b))]
+#[rapx::requires(Alive::<'b>(ptr))]
 unsafe fn as_ref<'b>(ptr: *const u32) -> &'b u32 {
     unsafe { &*ptr }
 }
