@@ -30,7 +30,7 @@ use crate::vm::state::{AllocKind, OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Mutability, Operand};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{Access, Alias, Alive, LiveAlias};
+use safety_tags::spec::{Access, AccessEvent, Alias, Alive, LiveAlias};
 use z3::ast::{Ast, Bool, Int};
 
 fn view_access(kind: HazardKind) -> Access {
@@ -131,15 +131,22 @@ fn collect_borrows<'tcx>(
             })?;
             Some((child, parent))
         });
-        let overlaps = sizes.as_ref().map(|(child, parent)| {
+        let memory_overlap = sizes.as_ref().map(|(child, parent)| {
             ranges_overlap(vm_state, &origin_val.z3_term, child, &val.z3_term, parent)
         });
-        let mut guard = Bool::from_bool(true);
-        let (access, authorized) = if *mutability == Mutability::Not {
-            let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-            // Interior mutability alone does not authorize an exclusive view.
-            let frozen = pointee.is_freeze(vm_state.tcx, env);
-            (Access::Shared, frozen.then(|| Bool::from_bool(false)))
+        let access = if *mutability == Mutability::Not {
+            // An exclusive view may need evidence about interior mutability.
+            if matches!(
+                trace.events.first(),
+                Some(AccessEvent::Borrow(Access::Exclusive))
+            ) {
+                let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
+                if !pointee.is_freeze(vm_state.tcx, env) {
+                    trace.incomplete |= memory_overlap.unwrap_or_else(|| Bool::from_bool(true));
+                    continue;
+                }
+            }
+            Access::Shared
         } else if !forwarded && allocations.is_some_and(|(a, b)| vm_state.alloc_derives_from(a, b))
         {
             let inactive = origin_place.as_local().is_some()
@@ -151,21 +158,22 @@ fn collect_borrows<'tcx>(
                     local,
                     origin_local,
                 );
-            // Containment in an inactive parent is sufficient for a reborrow.
-            // On the remaining paths authorization is still unknown.
+            // A contained reborrow from an inactive parent is permitted.
+            // Only potentially overlapping, unproven cases remain unresolved.
+            let mut unresolved = memory_overlap.unwrap_or_else(|| Bool::from_bool(true));
             if let (true, Some((child, parent))) = (inactive, sizes) {
                 let offset = &origin_val.z3_term - &val.z3_term;
-                guard = Bool::and(&[offset.ge(0), (offset + child).le(parent)]).not();
+                unresolved &= Bool::and(&[offset.ge(0), (offset + child).le(parent)]).not();
             }
-            (Access::Exclusive, None)
+            trace.incomplete |= unresolved;
+            continue;
         } else {
-            (Access::Exclusive, Some(Bool::from_bool(false)))
+            Access::Exclusive
         };
-        trace.state.aliases.push(LiveAlias {
+        trace.state.other_aliases.push(LiveAlias {
             access,
-            guard,
-            overlaps,
-            authorized,
+            guard: Bool::from_bool(true),
+            memory_overlap,
         });
     }
 }
@@ -355,7 +363,7 @@ pub(crate) fn check_alias_vm<'tcx>(
             } else {
                 Alias::check_read(is_copy, paths)
             };
-            hazard::solve(vm_state, constraints)
+            hazard::solve(vm_state, constraints, Bool::from_bool(false))
         }
     }
 }
@@ -477,7 +485,7 @@ fn collect_origin<'tcx>(
     if let Some(origin) = vm.resolve_origin(value) {
         if matches!(origin.kind, VmOriginKind::SharedRef | VmOriginKind::MutRef) {
             let shared = origin.kind == VmOriginKind::SharedRef;
-            trace.state.inherited_access = Some(if shared {
+            trace.state.pointer_access = Some(if shared {
                 Access::Shared
             } else {
                 Access::Exclusive
@@ -498,7 +506,7 @@ fn collect_origin<'tcx>(
                     return Some(return_lifetime(tcx, caller, &paths, root));
                 }
                 if !shared && source(root) == Some(Access::Shared) {
-                    trace.state.inherited_access = Some(Access::Shared);
+                    trace.state.pointer_access = Some(Access::Shared);
                 }
                 if shared
                     && !delegated
@@ -511,7 +519,7 @@ fn collect_origin<'tcx>(
         }
         if deref && origin.kind == VmOriginKind::RawPtr && origin.local.as_usize() <= body.arg_count
         {
-            trace.incomplete |= !delegated && !paths.is_empty();
+            trace.incomplete |= Bool::from_bool(!delegated && !paths.is_empty());
             return None;
         }
     }
@@ -534,7 +542,7 @@ fn collect_origin<'tcx>(
         {
             encapsulation::explore(tcx, caller, &origin, trace);
         } else {
-            trace.incomplete = true;
+            trace.incomplete = Bool::from_bool(true);
         }
         return None;
     }
@@ -545,7 +553,7 @@ fn collect_origin<'tcx>(
         && let Some(access) = source(root)
         && (resolved.fields.is_empty() || access == Access::Exclusive)
     {
-        trace.state.inherited_access = Some(access);
+        trace.state.pointer_access = Some(access);
         return Some(return_lifetime(tcx, caller, &paths, root));
     }
     if let Some(origin) = origin::any_struct_field_origin(tcx, caller, resolved)
@@ -555,7 +563,7 @@ fn collect_origin<'tcx>(
     } else if let Some(result) = hazard::private_fn_callsite_delegation(vm, caller, place, kind) {
         return Some(result);
     } else {
-        trace.incomplete = true;
+        trace.incomplete = Bool::from_bool(true);
     }
     None
 }

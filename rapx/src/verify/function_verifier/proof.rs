@@ -437,7 +437,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         #[derive(Default)]
         struct Pending {
             writes: BTreeSet<AccessOverlap>,
-            after_drop: Option<safety_tags::spec::AccessKind>,
+            after_drop: Option<safety_tags::spec::AccessEvent<z3::ast::Bool>>,
         }
         let mut uses = BTreeMap::<_, Pending>::new();
         let mut found = false;
@@ -461,15 +461,16 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 continue;
             }
             if let Some(slot) = slot {
-                if let Some((position, stmt, kind)) = liveness::first_slot_access(
+                if let Some((position, stmt, event)) = liveness::first_slot_access(
                     body,
                     slot,
                     caller_path[call_index + 1..].iter().copied(),
                     0,
+                    z3::ast::Bool::from_bool(true),
                 ) {
                     uses.entry((path[..=position].to_vec(), stmt))
                         .or_default()
-                        .after_drop = Some(kind);
+                        .after_drop = Some(event);
                 }
                 continue;
             }
@@ -584,9 +585,9 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 return unknown();
             }
             for (state, _) in cached.iter() {
-                let trace = match (&borrow, after_drop) {
+                let trace = match (&borrow, &after_drop) {
                     (Some(view), _) => view.bind(state, &writes),
-                    (_, Some(kind)) => AliasTrace::after_drop(kind),
+                    (_, Some(event)) => AliasTrace::after_drop(event.clone()),
                     _ => return unknown(),
                 };
                 result = result.and(trace.check(state));

@@ -28,9 +28,7 @@ use crate::vm::state::VmExecutor;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BasicBlock, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{TyCtxt, TyKind};
-use safety_tags::spec::{
-    Access, AccessEvent, AccessKind, Alias, AliasCondition, AliasConstraints, AliasState,
-};
+use safety_tags::spec::{Access, AccessEvent, Alias, AliasConstraints, AliasState};
 use std::collections::HashSet;
 use z3::ast::{Ast, Bool, Int};
 
@@ -105,7 +103,8 @@ impl<'tcx> ViewSite<'tcx> {
 pub(crate) struct AliasTrace {
     pub(super) state: AliasState<Bool>,
     pub(super) events: Vec<AccessEvent<Bool>>,
-    pub(super) incomplete: bool,
+    /// Paths with missing exploration or memory-model evidence.
+    pub(super) incomplete: Bool,
 }
 
 impl AliasTrace {
@@ -113,40 +112,30 @@ impl AliasTrace {
         Self {
             state: AliasState::default(),
             events: vec![AccessEvent::Borrow(borrow)],
-            incomplete: false,
+            incomplete: Bool::from_bool(false),
         }
     }
 
-    pub(super) fn record(&mut self, kind: AccessKind, guard: Bool) {
-        self.events.push(AccessEvent::Access {
-            kind,
-            guard,
-            overlaps: Bool::from_bool(true),
-        });
-    }
-
-    pub(crate) fn after_drop(kind: AccessKind) -> Self {
-        let mut trace = Self {
+    pub(crate) fn after_drop(event: AccessEvent<Bool>) -> Self {
+        Self {
             state: AliasState::default(),
-            events: vec![AccessEvent::Drop],
-            incomplete: false,
-        };
-        trace.record(kind, Bool::from_bool(true));
-        trace
+            events: vec![AccessEvent::Drop, event],
+            incomplete: Bool::from_bool(false),
+        }
     }
 
     pub(crate) fn check(self, vm: &VmExecutor<'_>) -> CheckResult {
-        let mut constraints = Alias::check(self.state, self.events);
-        if self.incomplete {
-            constraints.unknown = AliasCondition::Constant(true);
-        }
-        solve(vm, constraints)
+        solve(vm, Alias::check(self.state, self.events), self.incomplete)
     }
 }
 
-pub(super) fn solve(vm: &VmExecutor<'_>, constraints: AliasConstraints<Bool>) -> CheckResult {
+pub(super) fn solve(
+    vm: &VmExecutor<'_>,
+    constraints: AliasConstraints<Bool>,
+    incomplete: Bool,
+) -> CheckResult {
     let violation = constraints.conflict.resolve(Bool::from_bool).simplify();
-    let unknown = constraints.unknown.resolve(Bool::from_bool).simplify();
+    let unknown = (constraints.unknown.resolve(Bool::from_bool) | incomplete).simplify();
     if violation.as_bool() == Some(false) && unknown.as_bool() == Some(false) {
         return CheckResult::ProvedByRule;
     }
@@ -277,7 +266,7 @@ pub(super) fn explore<'tcx>(
         HashSet::new()
     };
 
-    trace.incomplete = suffixes.is_empty();
+    trace.incomplete = Bool::from_bool(suffixes.is_empty());
     for path in suffixes {
         let guard = std::cell::LazyCell::new(|| {
             if strict_call_escape {
@@ -291,7 +280,7 @@ pub(super) fn explore<'tcx>(
         let mut live_end = trace.events.len();
         for (index, &block_index) in path.iter().enumerate() {
             if crate::limit::verify_budget_expired() {
-                trace.incomplete = true;
+                trace.incomplete = Bool::from_bool(true);
                 break;
             }
             let block = &body.basic_blocks[block_index];
@@ -326,7 +315,7 @@ pub(super) fn explore<'tcx>(
                             &body.local_decls,
                         )
                     {
-                        trace.record(AccessKind::Write, (*guard).clone());
+                        trace.events.push(AccessEvent::Write((*guard).clone()));
                     }
                     if !matches!(rvalue, Rvalue::Ref(..) | Rvalue::RawPtr(..))
                         && !mir_utils::rvalue_source_place(rvalue).is_some_and(|place| {
@@ -336,11 +325,7 @@ pub(super) fn explore<'tcx>(
                     {
                         rvalue_any_place_matching(rvalue, &mut |place| {
                             if let Some(overlap) = read_overlap(place) {
-                                trace.events.push(AccessEvent::Access {
-                                    kind: AccessKind::Read,
-                                    guard: (*guard).clone(),
-                                    overlaps: overlap,
-                                });
+                                trace.events.push(AccessEvent::Read(&*guard & overlap));
                             }
                             false // Visit every aggregate operand.
                         });
@@ -356,12 +341,12 @@ pub(super) fn explore<'tcx>(
                 if check_writes
                     && terminator_writes_origin(tcx, caller, term, &origins, tree, &view_pointers)
                 {
-                    trace.record(AccessKind::Write, (*guard).clone());
+                    trace.events.push(AccessEvent::Write((*guard).clone()));
                 }
                 if !vec_owners.is_empty()
                     && terminator_invalidates_vec_owner(tcx, caller, term, &vec_owners, tree)
                 {
-                    trace.record(AccessKind::Invalidate, (*guard).clone());
+                    trace.events.push(AccessEvent::Invalidate((*guard).clone()));
                 }
                 if strict_call_escape
                     && block_index != call_block
@@ -370,7 +355,7 @@ pub(super) fn explore<'tcx>(
                         .iter()
                         .any(|origin| terminator_uses_origin(term, origin, tree))
                 {
-                    trace.record(AccessKind::Escape, (*guard).clone());
+                    trace.events.push(AccessEvent::Escape((*guard).clone()));
                 }
             }
             if let Some(&next) = path.get(index + 1) {
@@ -401,8 +386,8 @@ pub(super) fn reads_binding(
     from: usize,
 ) -> bool {
     matches!(
-        first_slot_access(body, local, path.iter().copied().enumerate(), from),
-        Some((_, _, AccessKind::Read))
+        first_slot_access(body, local, path.iter().copied().enumerate(), from, true),
+        Some((_, _, AccessEvent::Read(_)))
     )
 }
 
@@ -624,7 +609,7 @@ pub(super) fn private_fn_callsite_delegation(
             .map(|path| path.iter().copied().map(BasicBlock::from_usize).collect())
             .collect();
         let mut trace = explore(vm, view, &origins, &tree, None, &suffixes);
-        trace.incomplete |= paths.is_truncated() || paths.is_loop_bounded();
+        trace.incomplete |= Bool::from_bool(paths.is_truncated() || paths.is_loop_bounded());
         match trace.check(vm) {
             result @ CheckResult::Failed => {
                 crate::rap_debug!(

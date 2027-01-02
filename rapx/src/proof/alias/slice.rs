@@ -22,7 +22,7 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty;
 use rustc_middle::ty::{TyCtxt, TyKind};
-use safety_tags::spec::{AccessEvent, AccessKind};
+use safety_tags::spec::AccessEvent;
 use slice_places::{Origin, SlicePlaces};
 use std::collections::BTreeSet;
 use z3::ast::Bool;
@@ -44,13 +44,9 @@ impl<'tcx> ViewSite<'tcx> {
                     .map(|len| len.gt(0)),
             };
             if let Some(overlaps) = overlap {
-                trace.events.push(AccessEvent::Access {
-                    kind: AccessKind::Write,
-                    guard: Bool::from_bool(true),
-                    overlaps,
-                });
+                trace.events.push(AccessEvent::Write(overlaps));
             } else {
-                trace.incomplete = true;
+                trace.incomplete = Bool::from_bool(true);
             }
         }
         trace

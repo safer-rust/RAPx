@@ -212,33 +212,34 @@ pub(crate) fn borrowed_slot(
 }
 
 /// A whole assignment replaces the binding only after its inputs are read.
-pub(crate) fn first_slot_access(
+pub(crate) fn first_slot_access<B>(
     body: &rustc_middle::mir::Body<'_>,
     slot: Local,
     suffix: impl Iterator<Item = (usize, BasicBlock)>,
     mut from: usize,
-) -> Option<(usize, usize, safety_tags::spec::AccessKind)> {
-    use safety_tags::spec::AccessKind::{Read, Reinitialize};
+    condition: B,
+) -> Option<(usize, usize, safety_tags::spec::AccessEvent<B>)> {
+    use safety_tags::spec::AccessEvent::{Read, Reinitialize};
     let mut suffix = suffix.peekable();
     while let Some((position, block)) = suffix.next() {
         let data = &body.basic_blocks[block];
         for (i, stmt) in data.statements.iter().enumerate().skip(from) {
             if statement_uses_any_local(stmt, |l| l == slot) {
-                return Some((position, i, Read));
+                return Some((position, i, Read(condition)));
             }
             if matches!(&stmt.kind, StatementKind::StorageLive(l) | StatementKind::StorageDead(l) if *l==slot)
             {
                 return None;
             }
             if matches!(&stmt.kind, StatementKind::Assign(a) if a.0.as_local() == Some(slot)) {
-                return Some((position, i, Reinitialize));
+                return Some((position, i, Reinitialize(condition)));
             }
         }
         from = 0;
         let term = &data.rapx_terminator().kind;
         let end = data.statements.len();
         if terminator_uses_any_local(term, |l| l == slot) {
-            return Some((position, end, Read));
+            return Some((position, end, Read(condition)));
         }
         if let TerminatorKind::Call {
             destination,
@@ -252,9 +253,9 @@ pub(crate) fn first_slot_access(
                 position,
                 end,
                 if destination.projection.is_empty() {
-                    Reinitialize
+                    Reinitialize(condition)
                 } else {
-                    Read
+                    Read(condition)
                 },
             ));
         }

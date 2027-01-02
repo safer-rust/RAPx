@@ -11,7 +11,7 @@ use rustc_middle::mir::{
     BasicBlock, LocalDecls, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty;
-use safety_tags::spec::{Access, AccessKind, LiveAlias};
+use safety_tags::spec::{Access, AccessEvent, LiveAlias};
 use std::collections::HashSet;
 use z3::ast::Bool;
 
@@ -27,7 +27,7 @@ pub(super) fn explore<'tcx>(
     let mut origins = vec![PlaceKey::from_mir_place(place)];
     let root = pointer.provenance_alloc_id().map(|id| vm.root_alloc(id));
     let mut trace = AliasTrace::new(Access::Exclusive);
-    trace.incomplete = root.is_none() || suffixes.is_empty();
+    trace.incomplete = Bool::from_bool(root.is_none() || suffixes.is_empty());
     // Read the actual binding on this path, including pointer copies held
     // in aggregate fields. Raw pointers matter only if accessed later.
     for local in super::live_bindings(vm, query, true) {
@@ -59,14 +59,13 @@ pub(super) fn explore<'tcx>(
             if guards.is_empty() {
                 continue;
             }
-            let overlaps = id.and_then(|_| {
+            let memory_overlap = id.and_then(|_| {
                 super::references_overlap(vm, (pointer, pointer.ty), (value, value.ty))
             });
-            trace.state.aliases.push(LiveAlias {
+            trace.state.other_aliases.push(LiveAlias {
                 access: Access::Shared,
-                authorized: Some(Bool::from_bool(false)),
                 guard: Bool::or(&guards),
-                overlaps,
+                memory_overlap,
             });
         }
     }
@@ -76,11 +75,10 @@ pub(super) fn explore<'tcx>(
         let guard = std::cell::LazyCell::new(|| access_guard(vm, body, suffix));
         for &block_index in suffix {
             if crate::limit::verify_budget_expired() {
-                trace.incomplete = true;
+                trace.incomplete = Bool::from_bool(true);
                 return trace;
             }
             let block = &body.basic_blocks[block_index];
-            let mut record = |kind| trace.record(kind, (*guard).clone());
             for statement in &block.statements {
                 match &statement.kind {
                     StatementKind::Assign(assign) => {
@@ -114,12 +112,12 @@ pub(super) fn explore<'tcx>(
                                 .retain(|origin| !place_key_is_prefix_of(&target_key, origin));
                         }
                         if place_is_raw_access_to_live_origin(target, &live_origins) {
-                            record(AccessKind::Write);
+                            trace.events.push(AccessEvent::Write((*guard).clone()));
                         }
                         if rvalue_any_place_matching(rvalue, &mut |place| {
                             place_is_raw_access_to_live_origin(place, &live_origins)
                         }) {
-                            record(AccessKind::Read);
+                            trace.events.push(AccessEvent::Read((*guard).clone()));
                         }
                         let copies_origin = rvalue_copies_live_origin_value(rvalue, &live_origins);
                         kill_strongly_updated_origins(&body.local_decls, target, &mut live_origins);
@@ -146,7 +144,7 @@ pub(super) fn explore<'tcx>(
 
             let terminator = &block.rapx_terminator();
             if terminator_uses_live_origin(&terminator.kind, &live_origins) {
-                record(AccessKind::Escape);
+                trace.events.push(AccessEvent::Escape((*guard).clone()));
             }
             if let TerminatorKind::Call {
                 func,

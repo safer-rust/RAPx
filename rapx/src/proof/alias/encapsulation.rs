@@ -37,15 +37,14 @@ pub(super) fn explore(
 ) {
     let live = |access| LiveAlias {
         access,
-        authorized: Some(Bool::from_bool(false)),
         guard: Bool::from_bool(true),
-        overlaps: Some(Bool::from_bool(true)),
+        memory_overlap: Some(Bool::from_bool(true)),
     };
     if public_raw_field(tcx, origin) {
-        trace.state.aliases.push(live(Access::Exclusive));
+        trace.state.other_aliases.push(live(Access::Exclusive));
         return;
     }
-    trace.state.aliases.push(live(Access::Shared));
+    trace.state.other_aliases.push(live(Access::Shared));
     let Some(receiver) = receiver_access(tcx, current, Local::from_usize(1)) else {
         return;
     };
@@ -62,7 +61,7 @@ pub(super) fn explore(
             || (other == Access::Shared
                 && method_exposes_self_field(tcx, item, local, origin.field_index, &tree))
         {
-            trace.state.aliases.push(live(Access::Exclusive));
+            trace.state.other_aliases.push(live(Access::Exclusive));
         }
     };
     for impl_def_id in impls_for_struct(tcx, origin.struct_def_id) {
