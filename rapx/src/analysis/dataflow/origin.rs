@@ -15,7 +15,6 @@ use rustc_middle::ty::{Ty, TyCtxt, TyKind};
 pub struct FieldOrigin {
     pub struct_def_id: DefId,
     pub field_index: usize,
-    pub field_name: String,
 }
 
 /// Unwrap Ref / RawPtr / Adt layers to get the innermost ADT definition.
@@ -48,7 +47,6 @@ fn resolve_field_origin_inner<'tcx>(
             return Some(FieldOrigin {
                 struct_def_id,
                 field_index: idx,
-                field_name: field.name.to_string(),
             });
         }
         let (did, a) = adt_from_ty(field_ty)?;

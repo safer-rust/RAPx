@@ -72,7 +72,7 @@ pub(crate) fn prove_property<'tcx>(
 ) -> PredicateProof {
     match reachable_solver(state, cache) {
         Ok(_) => PredicateProof::Checked(
-            super::checker::PropertyChecker.check(state, query, property, cache),
+            super::checker::PropertyChecker::default().check(state, query, property, cache),
         ),
         Err(result) => result,
     }
@@ -92,19 +92,23 @@ pub(crate) fn prove_predicate(
     }
 }
 
-/// Prepare a solver only for complete, reachable execution states.
-fn reachable_solver(
-    state: &VmExecutor<'_>,
-    cache: &PropertyCache,
-) -> Result<Solver, PredicateProof> {
-    let failure = match state.execution_status() {
+/// A feasible counterexample requires complete execution of its prefix.
+pub(super) fn incomplete_reason(state: &VmExecutor<'_>) -> Option<UnknownReason> {
+    match state.execution_status() {
         ExecutionStatus::Complete => None,
         ExecutionStatus::Unsupported => Some(unsupported_reason(state.diagnostics())),
         ExecutionStatus::InlineTruncated | ExecutionStatus::InlineFallback => {
             Some(UnknownReason::IncompleteInline)
         }
-    };
-    if let Some(reason) = failure {
+    }
+}
+
+/// Prepare a solver only for complete, reachable execution states.
+fn reachable_solver(
+    state: &VmExecutor<'_>,
+    cache: &PropertyCache,
+) -> Result<Solver, PredicateProof> {
+    if let Some(reason) = incomplete_reason(state) {
         return Err(PredicateProof::Checked(CheckResult::Unknown(reason)));
     }
     let solver = Solver::new();

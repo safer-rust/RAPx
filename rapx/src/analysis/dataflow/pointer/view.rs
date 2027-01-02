@@ -36,81 +36,56 @@ pub(crate) fn transfer<'tcx>(
     }
 }
 
-/// Join possible views at block entry. Calls update their destination only on
-/// the normal edge. A fresh invocation in a loop seeds the same view again.
-pub(crate) fn view_entries<'tcx>(
+/// Update a returned binding only on the call's normal edge.
+pub(crate) fn transfer_call<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
-    start: BasicBlock,
-    view: Local,
-    extra: impl Fn(&TerminatorKind<'tcx>) -> bool,
-) -> Vec<HashSet<Local>> {
-    let mut entries = vec![HashSet::new(); body.basic_blocks.len()];
-    let mut work = Vec::new();
-    let term = body.basic_blocks[start].rapx_terminator();
-    for next in term.successors() {
-        if matches!(term.kind, TerminatorKind::Call { target, .. } if target != Some(next)) {
-            continue;
+    term: &TerminatorKind<'tcx>,
+    next: BasicBlock,
+    locals: &mut HashSet<Local>,
+    seed: bool,
+) {
+    let TerminatorKind::Call {
+        func,
+        args,
+        target: Some(target),
+        destination,
+        ..
+    } = term
+    else {
+        return;
+    };
+    let Some(dest) = destination.as_local().filter(|_| *target == next) else {
+        return;
+    };
+    let ty = body.local_decls[dest].ty;
+    let returns_view = || {
+        if !ty.is_ref() {
+            return false;
         }
-        entries[next.as_usize()].insert(view);
-        work.push(next);
-    }
-    while let Some(block) = work.pop() {
-        let data = &body.basic_blocks[block];
-        let mut locals = entries[block.as_usize()].clone();
-        for stmt in &data.statements {
-            transfer(body, &stmt.kind, &mut locals);
-        }
-        let term = data.rapx_terminator();
-        for next in term.successors() {
-            let mut out = locals.clone();
-            if let TerminatorKind::Call {
-                func,
-                args,
-                target: Some(target),
-                destination,
-                ..
-            } = &term.kind
-                && *target == next
-                && let Some(dest) = destination.as_local()
-            {
-                out.remove(&dest);
-                let ty = body.local_decls[dest].ty;
-                let returns_view = || {
-                    if !ty.is_ref() {
-                        return false;
-                    }
-                    let source = mir_utils::dep_callee_def_id(func)
-                        .and_then(|id| return_reference_source_arg(tcx, id));
-                    args.iter().enumerate().any(|(i, arg)| {
-                        let Some(src) = arg.node.place().and_then(|p| p.as_local()) else {
-                            return false;
-                        };
-                        if !locals.contains(&src) {
-                            return false;
-                        }
-                        if let Some(index) = source {
-                            return index == i;
-                        }
-                        // If MIR is opaque an optional payload may still escape.
-                        matches!(body.local_decls[src].ty.kind(), TyKind::Adt(adt, params)
+        let source =
+            mir_utils::dep_callee_def_id(func).and_then(|id| return_reference_source_arg(tcx, id));
+        args.iter().enumerate().any(|(i, arg)| {
+            let Some(src) = arg.node.place().and_then(|p| p.as_local()) else {
+                return false;
+            };
+            if !locals.contains(&src) {
+                return false;
+            }
+            if let Some(index) = source {
+                return index == i;
+            }
+            // If MIR is opaque an optional payload may still escape.
+            matches!(body.local_decls[src].ty.kind(), TyKind::Adt(adt, params)
                             if crate::def_ids::diagnostic_api::is_option(tcx, adt.did())
                                 && params.type_at(0) == ty)
-                    })
-                };
-                if block == start || extra(&term.kind) || returns_view() {
-                    out.insert(dest);
-                }
-            }
-            let entry = &mut entries[next.as_usize()];
-            let before = entry.len();
-            entry.extend(out);
-            if entry.len() != before {
-                work.push(next);
-            }
-        }
+        })
+    };
+    if seed || returns_view() {
+        locals.insert(dest);
+    } else {
+        locals.remove(&dest);
     }
-    entries
 }
 
 fn view_address_source<'tcx>(

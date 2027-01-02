@@ -16,7 +16,7 @@ use rustc_middle::ty::TyCtxt;
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum SliceWriteOverlap {
+pub(crate) enum AccessOverlap {
     Unresolved,
     NonEmptySlice,
     Confirmed,
@@ -52,19 +52,30 @@ pub(super) fn place_is_raw_access_to_any_origin(
         .is_some_and(|pointer| origins.iter().any(|origin| pointer.overlaps(origin)))
 }
 
-pub(super) fn place_is_raw_access_to_origin(
-    place: &Place<'_>,
-    origin: &PlaceKey,
-    tree: &AliasTree,
-    local_decls: &LocalDecls<'_>,
-) -> bool {
-    place_is_raw_access_to_any_origin(place, std::slice::from_ref(origin), tree, local_decls)
-}
-
-pub(super) struct SliceByteRange {
+/// Allocation-relative range with either a measured or symbolic byte count.
+pub(super) struct ByteRange<N> {
     root: (Local, Vec<usize>),
     start: i128,
-    end: i128,
+    pub(super) bytes: N,
+}
+
+impl<N> ByteRange<N> {
+    pub(super) fn new(tree: &AliasTree, pointer: &Operand<'_>, bytes: N) -> Option<Self> {
+        let (root, start) = tree.resolve_pointer_address(operand_mir_place(pointer)?.as_ref())?;
+        Some(Self { root, start, bytes })
+    }
+
+    pub(super) fn relative_offset(
+        &self,
+        tree: &AliasTree,
+        pointer: rustc_middle::mir::PlaceRef<'_>,
+    ) -> Option<i128> {
+        let (root, start) = tree.resolve_pointer_address(pointer)?;
+        if root != self.root {
+            return None;
+        }
+        start.checked_sub(self.start)
+    }
 }
 
 pub(super) fn slice_parts<'a, 'tcx>(
@@ -88,76 +99,6 @@ pub(super) fn slice_parts<'a, 'tcx>(
     Some((&pointer.node, &length.node))
 }
 
-impl SliceByteRange {
-    pub(super) fn is_empty(&self) -> bool {
-        self.start >= self.end
-    }
-
-    pub(super) fn from_parts<'tcx>(
-        tcx: TyCtxt<'tcx>,
-        caller: DefId,
-        body: &Body<'tcx>,
-        pointer: &Operand<'tcx>,
-        length: &Operand<'tcx>,
-        tree: &AliasTree,
-    ) -> Option<Self> {
-        let place = operand_mir_place(pointer)?;
-        let (root, start) = tree.resolve_pointer_address(place.as_ref())?;
-        let pointee = mir_utils::pointee_ty(place.ty(body, tcx).ty)?;
-        let item_size = i128::from(mir_utils::layout_of_ty(tcx, caller, pointee)?.size.bytes());
-        let bytes = item_size.checked_mul(tree.constant_value(length)?)?;
-        Some(Self {
-            root,
-            start,
-            end: start.checked_add(bytes)?,
-        })
-    }
-
-    pub(super) fn overlaps_deref<'tcx>(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        caller: DefId,
-        body: &Body<'tcx>,
-        tree: &AliasTree,
-        place: &Place<'tcx>,
-        include_base: bool,
-    ) -> Option<bool> {
-        let (pointer, ProjectionElem::Deref) = place.as_ref().last_projection()? else {
-            return None;
-        };
-        self.overlaps(tree, pointer, include_base, || {
-            let ty = place.ty(body, tcx).ty;
-            Some(i128::from(
-                mir_utils::layout_of_ty(tcx, caller, ty)?.size.bytes(),
-            ))
-        })
-    }
-
-    pub(super) fn shares_root(
-        &self,
-        tree: &AliasTree,
-        pointer: rustc_middle::mir::PlaceRef<'_>,
-    ) -> bool {
-        tree.resolve_pointer_address(pointer)
-            .is_some_and(|(root, _)| root == self.root)
-    }
-
-    pub(super) fn overlaps(
-        &self,
-        tree: &AliasTree,
-        pointer: rustc_middle::mir::PlaceRef<'_>,
-        include_base: bool,
-        size: impl FnOnce() -> Option<i128>,
-    ) -> Option<bool> {
-        let (root, start) = tree.resolve_pointer_address(pointer)?;
-        if root != self.root || (!include_base && self.start == 0 && start == 0) {
-            return None;
-        }
-        let end = start.checked_add(size()?)?;
-        Some(self.start < self.end && start < end && start < self.end && self.start < end)
-    }
-}
-
 pub(super) fn terminator_writes_origin<'tcx>(
     tcx: TyCtxt<'tcx>,
     caller: DefId,
@@ -174,7 +115,7 @@ pub(super) fn terminator_writes_origin<'tcx>(
     call_write_conflict(tcx, caller, terminator, tree, |place, _| {
         (!(place.projection.is_empty() && view_pointers.contains(&place.local))
             && matches_origin(place))
-        .then_some(SliceWriteOverlap::Confirmed)
+        .then_some(AccessOverlap::Confirmed)
     })
     .is_some()
 }
@@ -184,8 +125,8 @@ pub(super) fn call_write_conflict<'tcx>(
     caller: DefId,
     terminator: &TerminatorKind<'tcx>,
     tree: &AliasTree,
-    classify: impl Fn(&Place<'tcx>, Option<i128>) -> Option<SliceWriteOverlap>,
-) -> Option<SliceWriteOverlap> {
+    classify: impl Fn(&Place<'tcx>, Option<i128>) -> Option<AccessOverlap>,
+) -> Option<AccessOverlap> {
     let TerminatorKind::Call { func, args, .. } = terminator else {
         return None;
     };

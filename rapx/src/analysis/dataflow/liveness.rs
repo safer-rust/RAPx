@@ -158,128 +158,106 @@ fn terminator_uses_place<'tcx>(
     }
 }
 
-/// A later use must refer to the current binding. Stop at a whole-local
-/// definition and kill a call result only on the normal edge.
-pub(crate) fn used_after(
+pub(crate) fn stable_input(
     body: &rustc_middle::mir::Body<'_>,
-    start: BasicBlock,
-    statement: Option<usize>,
-    locals: &HashSet<Local>,
-) -> bool {
-    let guards = std::cell::LazyCell::new(|| switch_guards(body, start));
-    for &local in locals {
-        let mut seen = HashSet::new();
-        let mut stack = vec![(start, statement.map(|i| i + 1))];
-        'visit: while let Some((block, from)) = stack.pop() {
-            let data = &body.basic_blocks[block];
-            let term = data.rapx_terminator();
-            if let Some(from) = from {
-                if !seen.insert((block, from)) {
-                    continue;
-                }
-                let Some(rest) = data.statements.get(from..) else {
-                    return true;
-                };
-                for stmt in rest {
-                    if statement_uses_any_local(stmt, |l| l == local) {
-                        return true;
-                    }
-                    match &stmt.kind {
-                        StatementKind::Assign(a) if a.0.as_local() == Some(local) => {
-                            continue 'visit;
-                        }
-                        StatementKind::StorageDead(l) | StatementKind::StorageLive(l)
-                            if *l == local =>
-                        {
-                            continue 'visit;
-                        }
-                        _ => {}
-                    }
-                }
-                if terminator_uses_any_local(&term.kind, |l| l == local) {
-                    return true;
-                }
-            }
-            if matches!(term.kind, TerminatorKind::SwitchInt { .. })
-                && let Some(&next) = guards.get(&block)
-            {
-                stack.push((next, Some(0)));
-                continue;
-            }
-            for next in term.successors() {
-                if let TerminatorKind::Call {
-                    target: Some(t),
-                    destination,
-                    ..
-                } = &term.kind
-                    && *t == next
-                    && destination.as_local() == Some(local)
-                {
-                    continue;
-                }
-                stack.push((next, Some(0)));
-            }
+    bindings: &crate::util::mir_utils::LocalBindings,
+    mut local: Local,
+) -> Option<Local> {
+    use super::pointer_flow::{LocalSource, local_source};
+    for _ in 0..body.local_decls.len() {
+        if !bindings.is_stable(local, &[]) {
+            return None;
         }
+        if (1..=body.arg_count).contains(&local.as_usize()) {
+            return Some(local);
+        }
+        let LocalSource::Copy(src) = local_source(body, local)? else {
+            return None;
+        };
+        local = src;
     }
-    false
+    None
 }
 
-/// A switch edge dominating the access fixes the outcome of a later
-/// identical test of the same immutable input, even through MIR copies.
-fn switch_guards(
+/// Resolve reborrows on the actual path, including path-dependent assignments.
+pub(crate) fn borrowed_slot(
     body: &rustc_middle::mir::Body<'_>,
-    access: BasicBlock,
-) -> std::collections::HashMap<BasicBlock, BasicBlock> {
-    use super::pointer_flow::{LocalSource, local_source};
-    let bindings = crate::util::mir_utils::LocalBindings::collect(body);
-    let input = |mut local: Local| {
-        for _ in 0..body.local_decls.len() {
-            if !bindings.is_stable(local, &[]) {
-                return None;
-            }
-            if (1..=body.arg_count).contains(&local.as_usize()) {
-                return Some(local);
-            }
-            let LocalSource::Copy(src) = local_source(body, local)? else {
-                return None;
+    mut local: Local,
+    prefix: impl DoubleEndedIterator<Item = BasicBlock>,
+) -> Option<Local> {
+    use rustc_middle::mir::{ProjectionElem, Rvalue};
+    for block in prefix.rev() {
+        for stmt in body.basic_blocks[block].statements.iter().rev() {
+            let StatementKind::Assign(assign) = &stmt.kind else {
+                continue;
             };
-            local = src;
-        }
-        None
-    };
-    let mut fixed = std::collections::HashMap::new();
-    let mut switches = Vec::new();
-    let dom = body.basic_blocks.dominators();
-    for (bb, data) in rustc_middle::mir::traversal::reverse_postorder(body) {
-        let TerminatorKind::SwitchInt { discr, targets } = &data.rapx_terminator().kind else {
-            continue;
-        };
-        let Some(arg) = discr.place().and_then(|p| p.as_local()).and_then(input) else {
-            continue;
-        };
-        let key = (
-            arg,
-            targets.iter().map(|(value, _)| value).collect::<Vec<_>>(),
-        );
-        switches.push((bb, key.clone(), targets));
-        for (i, &arm) in targets.all_targets().iter().enumerate() {
-            if arm != START_BLOCK
-                && body.basic_blocks.predecessors()[arm].as_slice() == [bb]
-                && dom.dominates(arm, access)
-                && targets
-                    .all_targets()
-                    .iter()
-                    .filter(|&&bb| bb == arm)
-                    .count()
-                    == 1
-            {
-                fixed.insert(key, i);
-                break;
+            if assign.0.as_local() != Some(local) {
+                continue;
             }
+            local = match &assign.1 {
+                Rvalue::Ref(_, _, p) if p.projection.is_empty() => return Some(p.local),
+                Rvalue::Ref(_, _, p)
+                    if matches!(p.projection.as_slice(), [ProjectionElem::Deref]) =>
+                {
+                    p.local
+                }
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _) => p.as_local()?,
+                _ => return None,
+            };
         }
     }
-    switches
-        .into_iter()
-        .filter_map(|(bb, key, targets)| Some((bb, targets.all_targets()[*fixed.get(&key)?])))
-        .collect()
+    (1..=body.arg_count)
+        .contains(&local.as_usize())
+        .then_some(local)
+}
+
+/// A whole assignment replaces the binding only after its inputs are read.
+pub(crate) fn first_slot_access(
+    body: &rustc_middle::mir::Body<'_>,
+    slot: Local,
+    suffix: impl Iterator<Item = (usize, BasicBlock)>,
+    mut from: usize,
+) -> Option<(usize, usize, safety_tags::spec::AccessKind)> {
+    use safety_tags::spec::AccessKind::{Read, Reinitialize};
+    let mut suffix = suffix.peekable();
+    while let Some((position, block)) = suffix.next() {
+        let data = &body.basic_blocks[block];
+        for (i, stmt) in data.statements.iter().enumerate().skip(from) {
+            if statement_uses_any_local(stmt, |l| l == slot) {
+                return Some((position, i, Read));
+            }
+            if matches!(&stmt.kind, StatementKind::StorageLive(l) | StatementKind::StorageDead(l) if *l==slot)
+            {
+                return None;
+            }
+            if matches!(&stmt.kind, StatementKind::Assign(a) if a.0.as_local() == Some(slot)) {
+                return Some((position, i, Reinitialize));
+            }
+        }
+        from = 0;
+        let term = &data.rapx_terminator().kind;
+        let end = data.statements.len();
+        if terminator_uses_any_local(term, |l| l == slot) {
+            return Some((position, end, Read));
+        }
+        if let TerminatorKind::Call {
+            destination,
+            target: Some(target),
+            ..
+        } = term
+            && destination.local == slot
+            && suffix.peek().is_some_and(|(_, next)| next == target)
+        {
+            return Some((
+                position,
+                end,
+                if destination.projection.is_empty() {
+                    Reinitialize
+                } else {
+                    Read
+                },
+            ));
+        }
+    }
+    None
 }

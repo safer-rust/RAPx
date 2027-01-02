@@ -307,7 +307,7 @@ impl<'tcx> ConditionalReplay<'tcx> {
         for clause in &call.clauses {
             let proved = clause.site.premise.iter().all(|premise| {
                 let premise = FunctionVerifier::bind_property_to_checkpoint(premise, checkpoint);
-                PropertyChecker
+                PropertyChecker::default()
                     .check(
                         state,
                         &checkpoint.query_context(self.tcx),

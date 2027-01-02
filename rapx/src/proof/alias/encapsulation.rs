@@ -1,7 +1,10 @@
-//! Check whether other methods can invalidate a view into a struct field.
+//! Explore accesses through a raw field backing a returned view.
+use super::AliasTrace;
 use crate::util::fn_info::{free_fns_for_struct, impls_for_struct};
+use safety_tags::spec::{Access, AliasFact};
+use z3::ast::Bool;
 
-use super::access::{place_is_raw_access_to_origin, terminator_writes_origin};
+use super::access::{place_is_raw_access_to_any_origin, terminator_writes_origin};
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::origin::FieldOrigin;
 use crate::analysis::safety_flow::is_unsafe_fn;
@@ -13,38 +16,53 @@ use crate::util::mir_utils;
 use crate::util::mir_utils::rvalue_any_place_matching;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Local, Place, ProjectionElem, Rvalue, StatementKind};
-use rustc_middle::ty;
+use rustc_middle::mir::{Local, Mutability, Place, ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{AssocKind, TyCtxt, TyKind};
 use std::collections::HashSet;
 
-/// The mutability (`Not` / `Mut`) of the borrow carried by `self_local`'s type
-/// (a `&T` / `&mut T`), or `None` if it is not a reference. `self_local` is
-/// `_1` for a method receiver, and any parameter for a free function.
-fn self_borrow_mutability(
-    tcx: TyCtxt<'_>,
-    def_id: DefId,
-    self_local: Local,
-) -> Option<ty::Mutability> {
-    let body = tcx.optimized_mir(def_id);
-    match body.local_decls[self_local].ty.kind_ref() {
-        TyKind::Ref(_, _, m) => Some(*m),
+/// Permission of a method receiver or a free function parameter.
+fn receiver_access(tcx: TyCtxt<'_>, item: DefId, local: Local) -> Option<Access> {
+    match tcx.optimized_mir(item).local_decls[local].ty.kind_ref() {
+        TyKind::Ref(_, _, Mutability::Mut) => Some(Access::Exclusive),
+        TyKind::Ref(..) => Some(Access::Shared),
         _ => None,
     }
 }
 
-pub(super) fn escaped_self_field_violation(
+pub(super) fn explore(
     tcx: TyCtxt<'_>,
     current: DefId,
     origin: &FieldOrigin,
-) -> Option<String> {
-    if public_raw_field(tcx, origin) {
-        return Some(format!(
-            "returned view escapes while raw field `{}` is public",
-            origin.field_name
-        ));
-    }
-    let current_self = self_borrow_mutability(tcx, current, Local::from_usize(1));
+    trace: &mut AliasTrace,
+) {
+    let initial = if public_raw_field(tcx, origin) {
+        AliasFact::Exposed
+    } else {
+        AliasFact::Retained {
+            guard: Bool::from_bool(true),
+            overlaps: Some(Bool::from_bool(true)),
+        }
+    };
+    trace.facts.push(initial);
+    let Some(receiver) = receiver_access(tcx, current, Local::from_usize(1)) else {
+        return;
+    };
+    let mut collect = |item, local| {
+        let Some(other) = receiver_access(tcx, item, local) else {
+            return;
+        };
+        let tree = AliasTree::build(tcx, item);
+        let writes = method_writes_self_field(tcx, item, local, origin.field_index, &tree);
+        let exposes = method_exposes_self_field(tcx, item, local, origin.field_index, &tree);
+        if writes || exposes {
+            trace.facts.push(AliasFact::FieldAccess {
+                receiver,
+                other,
+                writes,
+                exposes,
+            });
+        }
+    };
     for impl_def_id in impls_for_struct(tcx, origin.struct_def_id) {
         for item in tcx.associated_item_def_ids(impl_def_id) {
             if *item == current {
@@ -65,11 +83,7 @@ pub(super) fn escaped_self_field_violation(
             if !tcx.is_mir_available(*item) {
                 continue;
             }
-            if let Some(reason) =
-                check_fn_against_field(tcx, *item, origin, current_self, Local::from_usize(1))
-            {
-                return Some(reason);
-            }
+            collect(*item, Local::from_usize(1));
         }
     }
     // A raw field is also reachable from free functions in the same module
@@ -83,47 +97,9 @@ pub(super) fn escaped_self_field_violation(
             continue;
         }
         for param_local in param_locals {
-            if let Some(reason) =
-                check_fn_against_field(tcx, fn_def_id, origin, current_self, param_local)
-            {
-                return Some(reason);
-            }
+            collect(fn_def_id, param_local);
         }
     }
-    None
-}
-
-/// Check whether `item` (a struct method or a same-module free function) writes
-/// or exposes the raw field `origin` through the borrow carried by `self_local`.
-/// A shared receiver excludes a competing mutable receiver. For two mutable
-/// receivers, writes still matter but returning a pointer alone is permitted.
-fn check_fn_against_field(
-    tcx: TyCtxt<'_>,
-    item: DefId,
-    origin: &FieldOrigin,
-    current_self: Option<ty::Mutability>,
-    self_local: Local,
-) -> Option<String> {
-    let item_self = self_borrow_mutability(tcx, item, self_local)?;
-    let current_self = current_self?;
-    if current_self == ty::Mutability::Not && item_self == ty::Mutability::Mut {
-        return None;
-    }
-    let tree = AliasTree::build(tcx, item);
-    let action = if method_writes_self_field(tcx, item, self_local, origin.field_index, &tree) {
-        "writes through"
-    } else if item_self == ty::Mutability::Not
-        && method_exposes_self_field(tcx, item, self_local, origin.field_index, &tree)
-    {
-        "exposes"
-    } else {
-        return None;
-    };
-    Some(format!(
-        "safe fn `{}` {action} raw field `{}`",
-        tcx.def_path_str(item),
-        origin.field_name
-    ))
 }
 
 fn public_raw_field(tcx: TyCtxt<'_>, origin: &FieldOrigin) -> bool {
@@ -144,7 +120,7 @@ fn method_writes_self_field(
     tree: &AliasTree,
 ) -> bool {
     let body = tcx.optimized_mir(method);
-    let origin = self_field_key(self_local, field_index);
+    let origins = [self_field_key(self_local, field_index)];
 
     for block in body.basic_blocks.iter() {
         for statement in &block.statements {
@@ -152,7 +128,7 @@ fn method_writes_self_field(
                 continue;
             };
             let (target, _) = assign.as_ref();
-            if place_is_raw_access_to_origin(target, &origin, tree, &body.local_decls)
+            if place_is_raw_access_to_any_origin(target, &origins, tree, &body.local_decls)
                 || place_raw_accesses_self_field(tcx, method, target, self_local, field_index)
             {
                 return true;
@@ -164,7 +140,7 @@ fn method_writes_self_field(
             tcx,
             method,
             &terminator.kind,
-            std::slice::from_ref(&origin),
+            &origins,
             tree,
             &HashSet::new(),
         ) {

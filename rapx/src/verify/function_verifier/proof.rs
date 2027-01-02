@@ -2,22 +2,20 @@
 //!
 //! Slice paths, replay retained MIR through the symbolic VM, and check properties.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::compat::MirTerminatorExt as _;
-
 use rustc_hir::def_id::DefId;
-use rustc_middle::{
-    mir::{BasicBlock, Local, Operand, Rvalue, StatementKind, TerminatorKind},
-    ty::TyCtxt,
-};
+use rustc_middle::mir::{BasicBlock, TerminatorKind};
 
-use crate::analysis::dataflow::call_read;
+use crate::analysis::dataflow::{call_read, liveness};
 use crate::analysis::path::{
     PathTree,
     graph::{PathEnumerator, PathGraph},
 };
 use crate::contract::{self, AndProperty, AtomProperty, OrProperty, Property, PropertyKind};
 use crate::def_ids;
-use crate::proof::alias::slice::{self, SliceUse, SliceWriteOverlap};
+use crate::proof::alias::{AccessOverlap, AliasTrace, ViewSite, ViewUse};
 use crate::proof::{
     checker::PropertyChecker,
     replay::{CachedGoal, ProofGoal},
@@ -33,13 +31,6 @@ use crate::verify::{
 
 use super::FunctionVerifier;
 use crate::vm::{VmExecutor, query_context::QueryContext, session::CleanupPolicy};
-
-/// First observed use of a local after a manual drop.
-enum LocalAccess {
-    None,
-    Read,
-    Reinitialized,
-}
 
 impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
     /// Check a checkpoint's properties in path order.
@@ -134,27 +125,14 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         properties: &[&Property<'tcx>],
         induction_header: Option<BasicBlock>,
     ) -> Vec<Vec<Option<(CheckResult, String)>>> {
-        let manual_drop = checkpoint
-            .callee
-            .is_some_and(|id| def_ids::other_api::is_manually_drop(self.tcx, id));
-        let drop_alias = manual_drop
-            && properties
-                .iter()
-                .any(|property| property.kind() == Some(PropertyKind::Alias));
-        let selected: Vec<_> = properties
-            .iter()
-            .enumerate()
-            .filter(|(_, property)| !(manual_drop && property.kind() == Some(PropertyKind::Alias)))
-            .collect();
         let mut results = Vec::new();
-        if !selected.is_empty() || drop_alias {
+        if !properties.is_empty() {
             let tree = &self.path_tree;
-            let selected_properties: Vec<_> =
-                selected.iter().map(|(_, property)| **property).collect();
-            let bound: Vec<_> = selected_properties
+            let bound: Vec<_> = properties
                 .iter()
                 .map(|property| Self::bind_property_to_checkpoint(property, checkpoint))
                 .collect();
+            let selected: Vec<_> = bound.iter().enumerate().collect();
             let entry_facts: Vec<_> = self
                 .target
                 .caller_requires
@@ -163,17 +141,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 .cloned()
                 .collect();
             let needs_post_deref = checkpoint.kind == CheckpointKind::RawPtrDeref
-                && selected_properties
+                && properties
                     .iter()
                     .any(|property| property.kind() == Some(PropertyKind::Alias));
-            let slice_properties = if selected_properties.is_empty() {
-                properties.to_vec()
-            } else {
-                selected_properties
-            };
             for goal in self
                 .slicer
-                .visit_path_tree_batch(tree, checkpoint, &slice_properties, cache.budget)
+                .visit_path_tree_batch(tree, checkpoint, properties, cache.budget)
                 .into_iter()
                 .rev()
             {
@@ -212,18 +185,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 if abstract_path {
                     description.push_str(&format!(" ({})", contract_steps.join(", ")));
                 }
-                if drop_alias {
-                    let result = self.check_drop_on_prefix(checkpoint, &goal.path.blocks);
-                    for (index, property) in properties.iter().enumerate() {
-                        if property.kind() == Some(PropertyKind::Alias) {
-                            path_results[index] = Some((result.clone(), description.clone()));
-                        }
-                    }
-                }
-                if selected.is_empty() {
-                    results.push(path_results);
-                    continue;
-                }
                 let header = self.range_header(checkpoint, &goal.path);
                 let prefix = goal.path.blocks.clone();
                 let goal = self.prepare_goal(tree, goal, &entry_facts);
@@ -233,14 +194,13 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         .get(&header)
                         .is_some_and(|proof| proof.invariant && !proof.refuted)
                     && !abstract_path
-                    && !drop_alias
                     && let Some(checks) =
                         self.check_range_goal(cache, checkpoint, &goal, header, &bound)
                 {
                     let label =
                         format!("{description} (symbolic index, proved invariant at {header:?})");
-                    for ((index, _), result) in selected.iter().zip(checks) {
-                        path_results[*index] = Some((result, label.clone()));
+                    for (index, result) in checks.into_iter().enumerate() {
+                        path_results[index] = Some((result, label.clone()));
                     }
                     results.push(path_results);
                     continue;
@@ -263,7 +223,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     &prefix,
                     deref_position,
                     &selected,
-                    &bound,
                     needs_post_deref,
                     false,
                 );
@@ -273,13 +232,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 {
                     // A proof stands with more facts, but the solver may not
                     // find it again, so recheck only what is left.
-                    let (unproved, unproved_bound): (Vec<_>, Vec<_>) = selected
+                    let unproved: Vec<_> = checked
                         .iter()
-                        .zip(&bound)
-                        .zip(&checked)
-                        .filter(|(_, (_, result))| !result.is_proved())
-                        .map(|((property, bound), _)| (*property, bound.clone()))
-                        .unzip();
+                        .filter(|(_, result)| !result.is_proved())
+                        .map(|(index, _)| selected[*index])
+                        .collect();
                     let rechecked = self.check_goal_properties(
                         cache,
                         checkpoint,
@@ -287,7 +244,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         &prefix,
                         deref_position,
                         &unproved,
-                        &unproved_bound,
                         needs_post_deref,
                         true,
                     );
@@ -318,8 +274,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         goal: &ProofGoal<'tcx>,
         prefix: &[usize],
         deref_position: Option<usize>,
-        selected: &[(usize, &&Property<'tcx>)],
-        bound: &[Property<'tcx>],
+        selected: &[(usize, &Property<'tcx>)],
         needs_post_deref: bool,
         conditional: bool,
     ) -> Vec<(usize, CheckResult)> {
@@ -327,13 +282,20 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         if budget.expired() {
             return Vec::new();
         }
-        let slice_alias = if selected
+        let query = checkpoint.query_context(self.tcx);
+        let manual_drop = query
+            .callee
+            .is_some_and(|id| def_ids::other_api::is_manually_drop(self.tcx, id));
+        let mut checker = PropertyChecker::default();
+        let continuations = if selected
             .iter()
-            .any(|(_, property)| property.kind() == Some(PropertyKind::Alias))
+            .any(|(_, p)| p.contains_kind(PropertyKind::Alias))
         {
-            self.check_slice_continuations(
+            self.replay_alias_accesses(
                 cache,
-                checkpoint,
+                &query,
+                &mut checker,
+                manual_drop,
                 prefix,
                 &goal.entry_facts,
                 conditional,
@@ -341,7 +303,6 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         } else {
             CheckResult::ProvedByRule
         };
-        let query = checkpoint.query_context(self.tcx);
         let split = deref_position.unwrap_or(goal.items.len());
         let pre_goal = ProofGoal {
             items: goal.items[..split].to_vec(),
@@ -382,10 +343,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         }
         selected
             .iter()
-            .zip(bound)
-            .map_while(|((index, property), bound_property)| {
+            .map_while(|(index, property)| {
                 if budget.expired() {
                     return None;
+                }
+                if manual_drop && property.kind() == Some(PropertyKind::Alias) {
+                    return Some((*index, continuations.clone()));
                 }
                 let post_deref = needs_post_deref && property.kind() == Some(PropertyKind::Alias);
                 if post_deref && post_states.is_none() {
@@ -395,12 +358,12 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     Some(states) if post_deref => states,
                     _ => cached,
                 };
-                let result = Self::check_cached_states(states, &query, bound_property, budget)?;
+                let result = checker.check_cached_states(states, &query, property, budget)?;
                 // A wrapper can inherit ptr::read's disjunction. A proved
                 // element cycle returns every moved value exactly once.
                 if matches!(result, CheckResult::Unknown(UnknownReason::Unimplemented))
                     && let (Some(&site), Some(callee)) = (prefix.last(), checkpoint.callee)
-                    && bound_property.disjuncts().iter().any(|branch| {
+                    && property.disjuncts().iter().any(|branch| {
                         let [contract::PropertyArg::Expr(contract::ContractExpr::Place(place))] =
                             branch.args() else { return false };
                         branch.kind() == Some(PropertyKind::Alias)
@@ -412,7 +375,7 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                     return Some((*index, CheckResult::ProvedByRule));
                 }
                 let result = if property.kind() == Some(PropertyKind::Alias) {
-                    result.and(slice_alias.clone())
+                    result.and(continuations.clone())
                 } else {
                     result
                 };
@@ -421,33 +384,31 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
             .collect()
     }
 
-    /// Validate slice write candidates on continuations of the current proof prefix.
-    fn check_slice_continuations(
+    /// Keep ownership suffixes on the checker so a disjunction checks
+    /// them only in its Alias branch. View uses and drops need VM replay.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_alias_accesses(
         &self,
         cache: &mut VmCache<'tcx>,
-        checkpoint: &Checkpoint<'tcx>,
+        query: &QueryContext<'tcx>,
+        checker: &mut PropertyChecker,
+        manual_drop: bool,
         prefix: &[usize],
         entry_facts: &[Property<'tcx>],
         conditional: bool,
     ) -> CheckResult {
         let budget = cache.budget;
-        let caller = checkpoint.caller;
+        let borrow = ViewSite::for_replay(self.tcx, query);
+        let caller = query.caller;
         let body = self.tcx.optimized_mir(caller);
-        let Some(destination) = checkpoint.destination.filter(|_| {
-            checkpoint.kind == CheckpointKind::UnsafeCall
-                && checkpoint.stmt_index == body.basic_blocks[checkpoint.block].statements.len()
-                && slice::is_raw_slice_call(self.tcx, body, checkpoint.block)
-        }) else {
-            return CheckResult::ProvedByRule;
-        };
         let Some(&site) = prefix.last() else {
             return CheckResult::ProvedByRule;
         };
         let tree = &self.path_tree;
-        let frame = site - checkpoint.block.as_usize();
+        let frame = site - query.block.as_usize();
         let unknown = || {
             CheckResult::Unknown(UnknownReason::UnsupportedEffect(vec![
-                "could not confirm a possible write while the slice is live".into(),
+                "could not replay an alias access".into(),
             ]))
         };
         let frame_block = |&id: &usize| {
@@ -457,13 +418,36 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         let Some(call_index) = prefix.iter().filter_map(frame_block).count().checked_sub(1) else {
             return unknown();
         };
-        let mut replayed = crate::compat::FxHashSet::default();
+        let slot = if manual_drop {
+            let Some(slot) = query
+                .args
+                .first()
+                .and_then(mir_utils::operand_mir_place)
+                .and_then(|p| p.as_local())
+                .and_then(|l| {
+                    liveness::borrowed_slot(body, l, prefix.iter().filter_map(frame_block))
+                })
+            else {
+                return unknown();
+            };
+            Some(slot)
+        } else {
+            None
+        };
+        #[derive(Default)]
+        struct Pending {
+            writes: BTreeSet<AccessOverlap>,
+            after_drop: Option<safety_tags::spec::AccessKind>,
+        }
+        let mut uses = BTreeMap::<_, Pending>::new();
+        let mut found = false;
         let mut checked_calls = crate::compat::FxHashSet::default();
         let mut result = CheckResult::ProvedByRule;
         for path in tree.iter().filter(|path| path.starts_with(prefix)) {
             if budget.expired() {
                 return unknown();
             }
+            found = true;
             let caller_path: Vec<_> = path
                 .iter()
                 .enumerate()
@@ -476,20 +460,45 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 result = unknown();
                 continue;
             }
-            let mut uses = Vec::new();
-            for (site, overlap) in slice::slice_write_candidates(
-                self.tcx,
-                caller,
-                body,
-                &caller_path,
-                call_index,
-                destination,
-            ) {
+            if let Some(slot) = slot {
+                if let Some((position, stmt, kind)) = liveness::first_slot_access(
+                    body,
+                    slot,
+                    caller_path[call_index + 1..].iter().copied(),
+                    0,
+                ) {
+                    uses.entry((path[..=position].to_vec(), stmt))
+                        .or_default()
+                        .after_drop = Some(kind);
+                }
+                continue;
+            }
+            // A statement creates its view within the current block. Call
+            // results exist only on the normal return edge.
+            let suffix = if query.callee.is_none() {
+                &caller_path[call_index..]
+            } else {
+                let suffix = &caller_path[call_index + 1..];
+                if !matches!(&body.basic_blocks[query.block].rapx_terminator().kind,
+                    TerminatorKind::Call{target:Some(start),..} if suffix.first().is_some_and(|(_,block)|block==start))
+                {
+                    continue;
+                }
+                suffix
+            };
+            checker
+                .suffixes
+                .push(suffix.iter().map(|&(_, block)| block).collect());
+            let Some(borrow) = &borrow else { continue };
+            for (site, overlap) in borrow.explore(self.tcx, &caller_path, call_index) {
                 match site {
-                    SliceUse::Local(position, statement) => {
-                        uses.push((path[..=position].to_vec(), statement, overlap));
+                    ViewUse::Local(position, statement) => {
+                        uses.entry((path[..=position].to_vec(), statement))
+                            .or_default()
+                            .writes
+                            .insert(overlap);
                     }
-                    SliceUse::Call {
+                    ViewUse::Call {
                         position,
                         callee,
                         view_args,
@@ -504,113 +513,85 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                         }
                         let (reads, covered) =
                             self.slice_read_prefixes(caller_prefix, callee, &view_args, budget);
-                        uses.extend(reads.into_iter().map(|(path, stmt)| (path, stmt, overlap)));
+                        for read in reads {
+                            uses.entry(read).or_default().writes.insert(overlap);
+                        }
                         if !covered {
                             let block = frame_block(&path[position]).unwrap();
-                            uses.push((
-                                caller_prefix.to_vec(),
-                                body.basic_blocks[block].statements.len(),
-                                SliceWriteOverlap::Unresolved,
-                            ));
+                            let end = body.basic_blocks[block].statements.len();
+                            uses.entry((caller_prefix.to_vec(), end))
+                                .or_default()
+                                .writes
+                                .insert(AccessOverlap::Unresolved);
                         }
                     }
                 }
             }
-            for (path, use_statement, overlap) in uses {
-                if !replayed.insert((path.clone(), use_statement, overlap)) {
-                    continue;
-                }
-                let end = path.len() - 1;
-                let mut items = Vec::new();
-                for index in 0..=end {
-                    let global = path[index];
-                    let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
-                    let block = BasicBlock::from_usize(local);
-                    let body = self
-                        .slicer
-                        .body_for_entry(global - local)
-                        .map(|entry| entry.body)
-                        .unwrap_or_else(|| self.slicer.body_for(def_id));
-                    let statements = if index == end {
-                        use_statement
-                    } else {
-                        body.basic_blocks[block].statements.len()
-                    };
-                    items.extend((0..statements).map(|stmt_index| RelevantItem::Statement {
+        }
+        if !found {
+            return unknown();
+        }
+        // Replay each use once, with every candidate observed on its prefix.
+        for ((path, use_statement), Pending { writes, after_drop }) in uses {
+            if budget.expired() {
+                return unknown();
+            }
+            let end = path.len() - 1;
+            let mut items = Vec::new();
+            for index in 0..=end {
+                let global = path[index];
+                let (def_id, local) = tree.block_fn_of(global).unwrap_or((caller, global));
+                let block = BasicBlock::from_usize(local);
+                let body = self
+                    .slicer
+                    .body_for_entry(global - local)
+                    .map(|entry| entry.body)
+                    .unwrap_or_else(|| self.slicer.body_for(def_id));
+                let statements = if index == end {
+                    use_statement
+                } else {
+                    body.basic_blocks[block].statements.len()
+                };
+                items.extend((0..statements).map(|stmt_index| RelevantItem::Statement {
+                    def_id,
+                    block,
+                    global_block: Some(global),
+                    stmt_index,
+                }));
+                if index < end && !tree.is_inlined_call_edge(global, path[index + 1]) {
+                    let next = path[index + 1];
+                    let (next_fn, next_block) = tree.block_fn_of(next).unwrap_or((caller, next));
+                    let switch_succ = (next_fn == def_id && next - next_block == global - local)
+                        .then(|| BasicBlock::from_usize(next_block));
+                    items.push(RelevantItem::Terminator {
                         def_id,
                         block,
                         global_block: Some(global),
-                        stmt_index,
-                    }));
-                    if index < end && !tree.is_inlined_call_edge(global, path[index + 1]) {
-                        let next = path[index + 1];
-                        let (next_fn, next_block) =
-                            tree.block_fn_of(next).unwrap_or((caller, next));
-                        let switch_succ = (next_fn == def_id
-                            && next - next_block == global - local)
-                            .then(|| BasicBlock::from_usize(next_block));
-                        items.push(RelevantItem::Terminator {
-                            def_id,
-                            block,
-                            global_block: Some(global),
-                            switch_succ,
-                        });
-                    }
+                        switch_succ,
+                    });
                 }
-                let goal = ProofGoal {
-                    items: self.inject_inline_boundaries(items, tree),
-                    entry_facts: entry_facts.to_vec(),
+            }
+            let goal = ProofGoal {
+                items: self.inject_inline_boundaries(items, tree),
+                entry_facts: entry_facts.to_vec(),
+            };
+            let cached = if conditional {
+                cache.conditional_states_for(goal)
+            } else {
+                cache.states_for(goal)
+            };
+            if budget.expired() {
+                return unknown();
+            }
+            for (state, _) in cached.iter() {
+                let trace = match (&borrow, after_drop) {
+                    (Some(view), _) => view.bind(state, &writes),
+                    (_, Some(kind)) => AliasTrace::after_drop(kind),
+                    _ => return unknown(),
                 };
-                let cached = if conditional {
-                    cache.conditional_states_for(goal)
-                } else {
-                    cache.states_for(goal)
-                };
-                if budget.expired() {
-                    return unknown();
-                }
-                for (state, _) in cached.iter() {
-                    let solver = z3::Solver::new();
-                    state.assert_query_constraints(&solver);
-                    let confirmed = match overlap {
-                        SliceWriteOverlap::Confirmed => true,
-                        SliceWriteOverlap::Unresolved => false,
-                        SliceWriteOverlap::NonEmptySlice => state
-                            .local_value(destination)
-                            .and_then(|view| view.slice_metadata_len())
-                            .is_some_and(|len| {
-                                solver.assert(len.gt(0));
-                                true
-                            }),
-                    };
-                    match crate::solver::check_linear_first(&solver) {
-                        z3::SatResult::Unsat => {}
-                        z3::SatResult::Sat
-                            if state.execution_status()
-                                == crate::vm::outcome::ExecutionStatus::Complete =>
-                        {
-                            if confirmed {
-                                return CheckResult::Failed;
-                            }
-                            result = CheckResult::Unknown(UnknownReason::UnsupportedProperty);
-                        }
-                        z3::SatResult::Unknown => {
-                            result = CheckResult::Unknown(UnknownReason::from_solver(&solver));
-                        }
-                        z3::SatResult::Sat => {
-                            let diagnostics = state.diagnostics();
-                            let mut effects: Vec<_> =
-                                diagnostics.unsupported_effects().iter().cloned().collect();
-                            effects.extend(diagnostics.unsupported_details().iter().cloned());
-                            effects.sort();
-                            effects.dedup();
-                            result = if effects.is_empty() {
-                                CheckResult::Unknown(UnknownReason::IncompleteInline)
-                            } else {
-                                CheckResult::Unknown(UnknownReason::UnsupportedEffect(effects))
-                            };
-                        }
-                    }
+                result = result.and(trace.check(state));
+                if result == CheckResult::Failed {
+                    return result;
                 }
             }
         }
@@ -700,217 +681,11 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
         bound
             .iter()
             .map(|property| {
-                Self::check_cached_states(states, &query, property, budget)
+                PropertyChecker::default()
+                    .check_cached_states(states, &query, property, budget)
                     .filter(CheckResult::is_proved)
             })
             .collect()
-    }
-
-    fn check_cached_states(
-        cached: &CachedGoal<'tcx>,
-        query: &QueryContext<'tcx>,
-        property: &Property<'tcx>,
-        budget: crate::limit::TargetTimeBudget,
-    ) -> Option<CheckResult> {
-        let mut result = CheckResult::ProvedByRule;
-        for (state, checks) in cached.iter() {
-            if budget.expired() {
-                return (result == CheckResult::Failed).then_some(result);
-            }
-            result = result.and(PropertyChecker.check(state, query, property, checks));
-        }
-        Some(result)
-    }
-
-    /// Check every path suffix after a `ManuallyDrop::drop` checkpoint.
-    ///
-    /// `ManuallyDrop::drop(&mut slot)` drops the contained value while the
-    /// wrapper remains live. A later read can use a dropped value. This forward
-    /// obligation scans each path suffix after the call.
-    fn check_drop_on_prefix(&self, checkpoint: &Checkpoint<'tcx>, prefix: &[usize]) -> CheckResult {
-        let tree = &self.path_tree;
-        let Some(slot) = self.drop_referent_local(tree, checkpoint, prefix) else {
-            return CheckResult::Unknown(UnknownReason::Unimplemented);
-        };
-        let mut found = false;
-        for path in tree.iter().filter(|path| path.starts_with(prefix)) {
-            found = true;
-            if self.drop_suffix_reads(tree, checkpoint.caller, slot, &path[prefix.len()..]) {
-                return CheckResult::Failed;
-            }
-        }
-        if found {
-            CheckResult::ProvedByRule
-        } else {
-            CheckResult::Unknown(UnknownReason::Unimplemented)
-        }
-    }
-
-    /// Follow the borrow passed to `ManuallyDrop::drop` on the current path.
-    /// A reference temporary can point at different slots on different paths.
-    fn drop_referent_local(
-        &self,
-        tree: &PathTree,
-        checkpoint: &Checkpoint<'tcx>,
-        prefix: &[usize],
-    ) -> Option<Local> {
-        let arg = checkpoint.args.first()?;
-        let place = mir_utils::operand_mir_place(arg)?;
-        let mut cur = place.local;
-        let body = self.tcx.optimized_mir(checkpoint.caller);
-        let mut before = (prefix.len(), usize::MAX);
-        loop {
-            let mut source = None;
-            'find: for (path_index, &global_block) in prefix.iter().enumerate().rev() {
-                if path_index > before.0 {
-                    continue;
-                }
-                let Some((def_id, local_block)) = tree.block_fn_of(global_block) else {
-                    continue;
-                };
-                if def_id != checkpoint.caller {
-                    continue;
-                }
-                let statements = &body.basic_blocks[BasicBlock::from_usize(local_block)].statements;
-                let end = if path_index == before.0 {
-                    before.1.min(statements.len())
-                } else {
-                    statements.len()
-                };
-                for stmt_index in (0..end).rev() {
-                    let StatementKind::Assign(assign) = &statements[stmt_index].kind else {
-                        continue;
-                    };
-                    let (target, rvalue) = assign.as_ref();
-                    if target.local == cur && target.projection.is_empty() {
-                        source = Some((rvalue, path_index, stmt_index));
-                        break 'find;
-                    }
-                }
-            }
-            let Some((rvalue, path_index, stmt_index)) = source else {
-                // A parameter can be the caller's `&mut slot`. A local with no
-                // visible definition may come from a call, which we cannot trace.
-                return (cur.as_usize() > 0 && cur.as_usize() <= body.arg_count).then_some(cur);
-            };
-            before = (path_index, stmt_index);
-            match rvalue {
-                Rvalue::Ref(_, _, referent) if referent.projection.is_empty() => {
-                    return Some(referent.local);
-                }
-                Rvalue::Ref(_, _, referent)
-                    if matches!(
-                        referent.projection.first(),
-                        Some(rustc_middle::mir::ProjectionElem::Deref)
-                    ) =>
-                {
-                    cur = referent.local;
-                }
-                Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _)
-                    if place.projection.is_empty() =>
-                {
-                    cur = place.local;
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    /// Classify the first access to `local` in `block` after a manual drop.
-    fn block_local_access(
-        tcx: TyCtxt<'tcx>,
-        caller: DefId,
-        block: usize,
-        local: Local,
-    ) -> LocalAccess {
-        let body = tcx.optimized_mir(caller);
-        let data = &body.basic_blocks[BasicBlock::from(block)];
-        for stmt in &data.statements {
-            if let StatementKind::Assign(assign) = &stmt.kind {
-                let (target, rvalue) = assign.as_ref();
-                if mir_utils::rvalue_any_place_matching(rvalue, &mut |p| p.local == local) {
-                    return LocalAccess::Read;
-                }
-                if target.local == local {
-                    return if target.projection.is_empty() {
-                        LocalAccess::Reinitialized
-                    } else {
-                        LocalAccess::Read
-                    };
-                }
-            }
-        }
-        {
-            let terminator = &data.rapx_terminator();
-            match &terminator.kind {
-                TerminatorKind::Call {
-                    args, destination, ..
-                } => {
-                    if args.iter().any(|a| match &a.node {
-                        Operand::Copy(p) | Operand::Move(p) => p.local == local,
-                        Operand::Constant(_) => false,
-                        Operand::RuntimeChecks(_) => false,
-                    }) {
-                        return LocalAccess::Read;
-                    }
-                    if destination.local == local {
-                        return if destination.projection.is_empty() {
-                            LocalAccess::Reinitialized
-                        } else {
-                            LocalAccess::Read
-                        };
-                    }
-                }
-                TerminatorKind::TailCall { args, .. } => {
-                    if args.iter().any(|a| match &a.node {
-                        Operand::Copy(p) | Operand::Move(p) => p.local == local,
-                        Operand::Constant(_) => false,
-                        Operand::RuntimeChecks(_) => false,
-                    }) {
-                        return LocalAccess::Read;
-                    }
-                }
-                TerminatorKind::SwitchInt { discr, .. }
-                | TerminatorKind::Assert { cond: discr, .. } => match discr {
-                    Operand::Copy(p) | Operand::Move(p) => {
-                        if p.local == local {
-                            return LocalAccess::Read;
-                        }
-                    }
-                    Operand::Constant(_) => {}
-                    Operand::RuntimeChecks(_) => {}
-                },
-                TerminatorKind::Drop { place, .. } if place.local == local => {
-                    return LocalAccess::Read;
-                }
-                _ => {}
-            }
-        }
-        LocalAccess::None
-    }
-
-    /// Whether a suffix reads the dropped slot before reinitializing it.
-    fn drop_suffix_reads(
-        &self,
-        tree: &PathTree,
-        caller: DefId,
-        slot: Local,
-        suffix: &[usize],
-    ) -> bool {
-        for &block in suffix {
-            let Some((def_id, local_block)) = tree.block_fn_of(block) else {
-                continue;
-            };
-            if def_id != caller {
-                continue;
-            }
-            match Self::block_local_access(self.tcx, caller, local_block, slot) {
-                LocalAccess::None => {}
-                LocalAccess::Read => return true,
-                LocalAccess::Reinitialized => return false,
-            }
-        }
-        false
     }
 
     /// Insert callee boundaries from each retained item's callsite ancestry.
@@ -1214,7 +989,8 @@ impl<'target, 'tcx> FunctionVerifier<'target, 'tcx> {
                 properties
                     .iter()
                     .map_while(|property| {
-                        Self::check_cached_states(cached, &query, property, budget)
+                        PropertyChecker::default()
+                            .check_cached_states(cached, &query, property, budget)
                             .map(|result| Self::loop_summary_result(result, abstract_path))
                     })
                     .collect(),

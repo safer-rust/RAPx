@@ -23,7 +23,11 @@ mod transmute;
 mod typed;
 mod util;
 
-pub(crate) struct PropertyChecker;
+#[derive(Default)]
+pub(crate) struct PropertyChecker {
+    /// Caller-frame continuations of this goal, shared by all alternatives.
+    pub(crate) suffixes: Vec<Vec<rustc_middle::mir::BasicBlock>>,
+}
 
 type NativeCheck = for<'tcx> fn(
     &PropertyChecker,
@@ -98,6 +102,23 @@ const fn native_check(kind: PropertyKind) -> Option<NativeCheck> {
 }
 
 impl PropertyChecker {
+    pub(crate) fn check_cached_states<'tcx>(
+        &self,
+        cached: &crate::proof::replay::CachedGoal<'tcx>,
+        query: &QueryContext<'tcx>,
+        property: &Property<'tcx>,
+        budget: crate::limit::TargetTimeBudget,
+    ) -> Option<CheckResult> {
+        let mut result = CheckResult::ProvedByRule;
+        for (state, checks) in cached.iter() {
+            if budget.expired() {
+                return (result == CheckResult::Failed).then_some(result);
+            }
+            result = result.and(self.check(state, query, property, checks));
+        }
+        Some(result)
+    }
+
     /// Check one property in one replayed state using the supplied MIR bindings.
     /// A proved result may be vacuous on an unreachable state. Callers must
     /// establish path coverage separately before drawing a whole-function or

@@ -573,13 +573,6 @@ pub(crate) fn catch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
-/// Return a stable, human-readable name for a MIR call operand.
-pub fn call_name(tcx: TyCtxt<'_>, func: &Operand<'_>) -> String {
-    dep_callee_def_id(func)
-        .map(|def_id| tcx.def_path_str(def_id))
-        .unwrap_or_else(|| format!("{func:?}"))
-}
-
 /// Return the zero-based argument index of `local`, if it is a MIR argument.
 ///
 /// MIR local `_0` is the return place; argument locals start at `_1`.
@@ -736,18 +729,16 @@ pub fn blocks_reachable_after_call(
     call_block: BasicBlock,
 ) -> HashSet<BasicBlock> {
     let body = tcx.optimized_mir(caller);
-    let mut starts = Vec::new();
-    if let TerminatorKind::Call { target, .. } =
-        &body.basic_blocks[call_block].rapx_terminator().kind
-        && let Some(target) = target
-    {
-        starts.push(*target);
-    } else {
-        starts.extend(body.basic_blocks[call_block].rapx_terminator().successors());
-    }
+    let term = body.basic_blocks[call_block].rapx_terminator();
+    let starts = match &term.kind {
+        TerminatorKind::Call { target, .. } => target.iter().copied().collect(),
+        _ => term.successors().collect(),
+    };
+    reachable_from(body, starts)
+}
 
+pub(crate) fn reachable_from(body: &Body<'_>, mut stack: Vec<BasicBlock>) -> HashSet<BasicBlock> {
     let mut seen = HashSet::new();
-    let mut stack = starts;
     while let Some(block) = stack.pop() {
         if !seen.insert(block) {
             continue;

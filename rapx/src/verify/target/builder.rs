@@ -162,10 +162,14 @@ fn implicit_call_checks<'tcx>(
     requires: &[Property<'tcx>],
 ) -> Vec<Property<'tcx>> {
     let mut checks = Vec::new();
-    // Byte copies can be temporary (e.g. a swap). The VM follows those
-    // values to their final owners instead of requiring Copy at this call.
+    // Track a direct copy of a Box owner. Generic byte shuffles (such as
+    // swaps) still rely on the VM to follow values to their final owners.
     if let Some(producer) = alias_producer(tcx, callee)
-        && !matches!(producer, AliasProducer::CopyMemory(_))
+        && (!matches!(producer, AliasProducer::CopyMemory(_))
+            || (pointer_copy::direct_copy_flow(tcx, callee).is_some()
+                && crate::util::mir_utils::fn_def_first_type_arg(func)
+                    .and_then(|ty| pointer_copy::box_owner(tcx, ty))
+                    .is_some()))
         && producer.source() < arg_count
     {
         let mut source = ContractPlace::arg(producer.source());

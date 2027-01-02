@@ -104,7 +104,7 @@ impl<'tcx> LoopVerifier<'_, 'tcx> {
                 states.iter().all(|state| {
                     let cache = PropertyCache::default();
                     invariants.iter().all(|property| {
-                        PropertyChecker
+                        PropertyChecker::default()
                             .is_vacuous_projected_property(state, &query, property, &cache)
                             || property
                                 .args()
@@ -1483,7 +1483,8 @@ fn check_pointer_state<'tcx>(
     // Use the pointer checkers at a loop head only where their rule is a
     // property of the current state. A fresh Box transfer can also establish
     // Alias when the replay has no operation that could expose the allocation.
-    let vacuous = PropertyChecker.is_vacuous_projected_property(state, query, property, cache);
+    let vacuous =
+        PropertyChecker::default().is_vacuous_projected_property(state, query, property, cache);
     if !vacuous {
         let value = state.callsite_contract_target_value(&query.args, property);
         if value

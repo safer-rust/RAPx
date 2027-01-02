@@ -321,6 +321,20 @@ impl<'tcx> VmExecutor<'tcx> {
         self.load_value(alloc_id, view_ty, &[])
     }
 
+    /// Resolve a local at the checkpoint even when replay stops inside a callee.
+    pub(crate) fn local_in_function(&self, owner: DefId, local: Local) -> Option<&VmValue<'tcx>> {
+        if self.current_def_id() == owner {
+            return self.local_value(local);
+        }
+        let caller = self
+            .path_state
+            .caller_frames
+            .iter()
+            .rev()
+            .find(|saved| saved.frame.current_def_id == owner)?;
+        self.frame_local_value(&caller.frame, local)
+    }
+
     /// Bind a whole value to a MIR local (store it at `path == []` in the
     /// allocation backing the local, allocating that stack slot on demand).
     pub(crate) fn set_local(&mut self, local: Local, value: VmValue<'tcx>) {

@@ -1,4 +1,4 @@
-//! Track ownership uses after reading from `ManuallyDrop`.
+//! Track both owners after a read or a whole-value copy.
 
 use crate::compat::{FxHashMap, FxHashSet, MirTerminatorExt as _};
 use crate::def_ids::{
@@ -9,181 +9,275 @@ use crate::def_ids::{
 use crate::util::mir_utils;
 use rustc_middle::{
     mir::{
-        Body, BorrowKind, CastKind, Local, Location, Operand, Place, ProjectionElem, Rvalue,
+        BasicBlock, BorrowKind, CastKind, Local, Location, Operand, Place, ProjectionElem, Rvalue,
         StatementKind, TerminatorKind,
         visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor},
     },
     ty::{Ty, TyCtxt, TyKind},
 };
 
-use crate::vm::query_context::QueryContext;
+use crate::analysis::dataflow::{escape, liveness, pointer_copy};
+use crate::vm::{VmExecutor, query_context::QueryContext, state::VmValue};
+use safety_tags::spec::ReadEvent;
+use z3::ast::Bool;
 
-/// Detect two drops of the same nonempty Box allocation along one normal continuation.
-/// Stop at operations that could replace an owner or require following another path.
-pub(super) fn both_copies_are_dropped<'tcx>(
-    tcx: TyCtxt<'tcx>,
+pub(super) type Paths = Vec<(Bool, Vec<ReadEvent>)>;
+
+/// A copy must cover the whole local, including its exact element type.
+fn copy_slot<'tcx>(vm: &VmExecutor<'tcx>, value: &VmValue<'tcx>) -> Option<Local> {
+    let (id, offset) = vm.storage_location(
+        value.provenance_alloc_id()?,
+        &value.provenance.as_ref()?.offset,
+    );
+    let (local, _) = vm.local_allocations().find(|&(_, root)| root == id)?;
+    let ty = mir_utils::pointee_ty(value.ty)?;
+    (offset.as_u64() == Some(0) && ty == vm.frame_body().local_decls[local].ty).then_some(local)
+}
+
+pub(super) fn explore<'tcx>(
+    vm: &VmExecutor<'tcx>,
+    query: &QueryContext<'tcx>,
+    arg: &Operand<'tcx>,
+    value: &VmValue<'tcx>,
+    copy: bool,
+    suffixes: &[Vec<BasicBlock>],
+    paths: &mut Paths,
+) {
+    if copy {
+        if let Some(dst) = query.args.get(1)
+            && let Some(source) = copy_slot(vm, value)
+            && let Some(result) = copy_slot(vm, &vm.value_of_operand(dst))
+        {
+            explore_drops(vm, query, source, result, suffixes, paths);
+        }
+        return;
+    }
+    let tcx = vm.tcx;
+    if query
+        .callee
+        .is_some_and(|id| diagnostic_api::is_ptr_read(tcx, id))
+        && let Some(id) = value.provenance_alloc_id()
+        && let root = vm.root_alloc(id)
+        && let Some(adt) = vm
+            .alloc(root)
+            .element_ty
+            .as_ty()
+            .and_then(|ty| ty.ty_adt_def())
+        && (lang_api::matches(tcx, adt.did(), LangItem::ManuallyDrop)
+            || type_ids::is_std_box(adt.did()))
+    {
+        if let Some((local, _)) = vm.local_allocations().find(|&(_, id)| id == root) {
+            if let Some(p) = &value.provenance
+                && vm.storage_location(id, &p.offset).1.as_u64() == Some(0)
+                && let Some(result) = query.destination
+            {
+                explore_drops(vm, query, local, result, suffixes, paths);
+            }
+            if let Some(&source) = mir_utils::operand_mir_place(arg)
+                && source_is_abandoned(tcx, query, local, source, suffixes)
+            {
+                for (_, events) in paths {
+                    events.push(ReadEvent::SourceAbandoned);
+                }
+            }
+        }
+        return;
+    }
+    paths[0].1.push(
+        if escape::destination_flows_to_return(tcx, query.caller, query.destination) {
+            ReadEvent::ResultReturned
+        } else {
+            ReadEvent::ResultLocal
+        },
+    );
+}
+
+/// Keep the two handles and their drops together on each normal continuation.
+fn explore_drops<'tcx>(
+    vm: &VmExecutor<'tcx>,
     query: &QueryContext<'tcx>,
     source: Local,
-) -> bool {
+    result: Local,
+    suffixes: &[Vec<BasicBlock>],
+    paths: &mut Paths,
+) {
+    let tcx = vm.tcx;
     let body = tcx.optimized_mir(query.caller);
-    let Some(result) = query.destination.filter(|&result| result != source) else {
-        return false;
-    };
     let wrapper = body.local_decls[source].ty;
-    let TyKind::Adt(wrapper_def, wrapper_args) = wrapper.kind() else {
-        return false;
+    let Some(owner) = pointer_copy::box_owner(tcx, wrapper) else {
+        return;
     };
-    if !lang_api::matches(tcx, wrapper_def.did(), LangItem::ManuallyDrop) {
-        return false;
+    if result == source || pointer_copy::box_owner(tcx, body.local_decls[result].ty) != Some(owner)
+    {
+        return;
     }
-    let owner = wrapper_args.type_at(0);
-    let result_ty = body.local_decls[result].ty;
-    let TyKind::Adt(box_adt, box_args) = owner.kind() else {
-        return false;
+    let TyKind::Adt(_, box_args) = owner.kind() else {
+        return;
     };
-    if (result_ty != owner && result_ty != wrapper) || !type_ids::is_std_box(box_adt.did()) {
-        return false;
-    }
     let pointee = box_args.type_at(0);
     let env = crate::compat::typing_env_post_analysis(tcx, query.caller);
     if !type_ids::is_global_allocator(tcx, box_args.type_at(1))
         || pointee.needs_drop(tcx, env)
         || !mir_utils::type_layout(tcx, query.caller, pointee).is_some_and(|(_, size)| size > 0)
     {
-        return false;
+        return;
     }
 
     let call = &body.basic_blocks[query.block];
-    let TerminatorKind::Call {
-        target: Some(mut block),
-        destination,
-        ..
-    } = call.rapx_terminator().kind
-    else {
-        return false;
+    if query.stmt_index != call.statements.len()
+        || !matches!(&call.rapx_terminator().kind,
+        TerminatorKind::Call{destination,..} if destination.as_local()==query.destination)
+    {
+        return;
+    }
+    let bindings = std::cell::LazyCell::new(|| mir_utils::LocalBindings::collect(body));
+    if suffixes.is_empty() {
+        return;
+    }
+    // Only a completed continuation proves that the result stayed local.
+    // Keep observed drops even if a later operation is unsupported.
+    let stays_local = |suffix: &[BasicBlock],
+                       guard: &mut Bool,
+                       events: &mut Vec<ReadEvent>|
+     -> Option<()> {
+        let mut copies = [source, result];
+        let mut dropped = FxHashSet::default();
+        let mut expected = *suffix.first()?;
+        for (index, &block) in suffix.iter().enumerate() {
+            if block != expected || block == query.block || crate::limit::verify_budget_expired() {
+                return None;
+            }
+            let data = &body.basic_blocks[block];
+            let transfer = |copies: &mut [Local; 2], src: Local, dst: Local| {
+                if dst.as_usize() == 0 || dropped.contains(&src) {
+                    return None;
+                }
+                *copies.iter_mut().find(|l| **l == src)? = dst;
+                Some(())
+            };
+            for statement in &data.statements {
+                match &statement.kind {
+                    StatementKind::StorageLive(l) if copies.contains(l) => return None,
+                    StatementKind::StorageDead(l)
+                        if copies.contains(l)
+                            && body.local_decls[*l].ty == owner
+                            && !dropped.contains(l) =>
+                    {
+                        return None;
+                    }
+                    StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Nop => {}
+                    StatementKind::Assign(assign) => {
+                        let (place, value) = &**assign;
+                        let local = place.as_local().filter(|l| !copies.contains(l))?;
+                        match value {
+                            Rvalue::Ref(_, BorrowKind::Mut { .. }, _) if local.as_usize() != 0 => {}
+                            Rvalue::Use(Operand::Copy(_), ..)
+                                if body.local_decls[local].ty.is_bool() => {}
+                            Rvalue::Use(Operand::Move(p), ..) => {
+                                transfer(&mut copies, p.as_local()?, local)?
+                            }
+                            Rvalue::Use(Operand::Constant(_), ..) => {}
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            let released = match &data.rapx_terminator().kind {
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    let input =
+                        liveness::stable_input(body, &bindings, discr.place()?.as_local()?)?;
+                    if !body.local_decls[input].ty.is_bool() {
+                        return None;
+                    }
+                    expected = *suffix.get(index + 1)?;
+                    let yes = targets.target_for_value(1) == expected;
+                    let no = targets.target_for_value(0) == expected;
+                    if !yes && !no {
+                        return None;
+                    }
+                    if yes != no {
+                        *guard = Bool::and(&[
+                            guard.clone(),
+                            vm.local_value(input)?.z3_term.eq(i64::from(yes)),
+                        ]);
+                    }
+                    continue;
+                }
+                TerminatorKind::Return => {
+                    return copies
+                        .iter()
+                        .all(|l| dropped.contains(l) || body.local_decls[*l].ty != owner)
+                        .then_some(());
+                }
+                TerminatorKind::Goto { target, .. } => {
+                    expected = *target;
+                    continue;
+                }
+                TerminatorKind::Drop { place, target, .. }
+                    if body.local_decls[place.local].ty == owner =>
+                {
+                    expected = *target;
+                    place.as_local()?
+                }
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(target),
+                    ..
+                } => {
+                    let [arg] = args.as_ref() else { return None };
+                    let dest = destination.as_local().filter(|l| !copies.contains(l))?;
+                    let callee = mir_utils::dep_callee_def_id(func)?;
+                    let arg = arg.node.place()?.as_local()?;
+                    expected = *target;
+                    if other_api::is_manually_drop_into_inner(tcx, callee) {
+                        transfer(&mut copies, arg, dest)?;
+                        continue;
+                    } else if other_api::is_manually_drop(tcx, callee) {
+                        liveness::borrowed_slot(body, arg, suffix[..=index].iter().copied())?
+                    } else if diagnostic_api::is_drop(tcx, callee)
+                        && body.local_decls[arg].ty == owner
+                    {
+                        arg
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            if !copies.contains(&released) {
+                return None;
+            }
+            events.push(if released == copies[0] {
+                ReadEvent::SourceDropped
+            } else {
+                ReadEvent::ResultDropped
+            });
+            dropped.insert(released);
+        }
+        None
     };
-    if query.stmt_index != call.statements.len() || destination.as_local() != Some(result) {
-        return false;
-    }
-    let mut seen = FxHashSet::default();
-    let mut borrows = FxHashMap::default();
-    let mut copies = [source, result];
-    let mut dropped = FxHashSet::default();
-    while block != query.block && seen.insert(block) {
-        let data = &body.basic_blocks[block];
-        for statement in &data.statements {
-            match &statement.kind {
-                StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
-                    if copies.contains(local) && !dropped.contains(local) {
-                        return false;
-                    }
-                    borrows.remove(local);
-                }
-                StatementKind::Nop => {}
-                StatementKind::Assign(assign) => {
-                    let (place, value) = &**assign;
-                    let Some(local) = place.as_local() else {
-                        return false;
-                    };
-                    if copies.contains(&local) || borrows.contains_key(&local) {
-                        return false;
-                    }
-                    match value {
-                        Rvalue::Ref(_, BorrowKind::Mut { .. }, place) => {
-                            let Some(borrowed) = place.as_local().filter(|l| copies.contains(l))
-                            else {
-                                return false;
-                            };
-                            borrows.insert(local, borrowed);
-                        }
-                        Rvalue::Use(Operand::Move(place), ..) => {
-                            let Some(copy) = copies.iter_mut().find(|copy| {
-                                place.as_local() == Some(**copy) && !dropped.contains(*copy)
-                            }) else {
-                                return false;
-                            };
-                            borrows.retain(|_, borrowed| borrowed != copy);
-                            *copy = local;
-                        }
-                        Rvalue::Use(Operand::Constant(_), ..) => {}
-                        _ => return false,
-                    }
-                }
-                _ => return false,
-            }
-        }
-
-        match &data.rapx_terminator().kind {
-            TerminatorKind::Goto { target, .. } => block = *target,
-            TerminatorKind::Drop { place, target, .. }
-                if place.as_local().is_some_and(|local| {
-                    copies.contains(&local) && body.local_decls[local].ty == owner
-                }) =>
-            {
-                dropped.insert(place.local);
-                block = *target;
-            }
-            TerminatorKind::Call {
-                func,
-                args,
-                destination,
-                target: Some(target),
-                ..
-            } => {
-                let Some(dest) = destination
-                    .as_local()
-                    .filter(|l| !copies.contains(l) && !borrows.contains_key(l))
-                else {
-                    return false;
-                };
-                let [argument] = args.as_ref() else {
-                    return false;
-                };
-                let Some((callee, argument)) = mir_utils::dep_callee_def_id(func).zip(
-                    mir_utils::operand_mir_place(&argument.node).and_then(|place| place.as_local()),
-                ) else {
-                    return false;
-                };
-                if other_api::is_manually_drop_into_inner(tcx, callee)
-                    && !dropped.contains(&argument)
-                {
-                    let Some(copy) = copies.iter_mut().find(|copy| **copy == argument) else {
-                        return false;
-                    };
-                    borrows.retain(|_, borrowed| borrowed != copy);
-                    *copy = dest;
-                } else if other_api::is_manually_drop(tcx, callee) {
-                    let Some(copy) = borrows.get(&argument).copied() else {
-                        return false;
-                    };
-                    dropped.insert(copy);
-                } else if diagnostic_api::is_drop(tcx, callee)
-                    && copies.contains(&argument)
-                    && body.local_decls[argument].ty == owner
-                {
-                    dropped.insert(argument);
-                } else {
-                    return false;
-                }
-                block = *target;
-            }
-            _ => return false,
-        }
-        if copies.iter().all(|copy| dropped.contains(copy)) {
-            return true;
+    paths.resize_with(suffixes.len(), || (Bool::from_bool(true), Vec::new()));
+    for (suffix, (guard, events)) in suffixes.iter().zip(paths) {
+        if stays_local(suffix, guard, events).is_some() {
+            events.push(ReadEvent::ResultLocal);
         }
     }
-    false
 }
 
 /// Follow only exact projections of a local `ManuallyDrop`. Every use of the
 /// local and of its derived pointers must be accounted for, including uses
 /// before the read that could allow an alias to escape.
-pub(super) fn source_is_abandoned<'tcx>(
+fn source_is_abandoned<'tcx>(
     tcx: TyCtxt<'tcx>,
     query: &QueryContext<'tcx>,
     root: Local,
     source: Place<'tcx>,
+    suffixes: &[Vec<BasicBlock>],
 ) -> bool {
     let body = tcx.optimized_mir(query.caller);
     if root.as_usize() <= body.arg_count || !source.projection.is_empty() {
@@ -197,16 +291,13 @@ pub(super) fn source_is_abandoned<'tcx>(
     }
 
     // Follow both the normal and unwind successors of the read.
-    let mut after_read = FxHashSet::default();
-    let mut pending: Vec<_> = body.basic_blocks[query.block]
-        .rapx_terminator()
-        .successors()
-        .collect();
-    while let Some(block) = pending.pop() {
-        if after_read.insert(block) {
-            pending.extend(body.basic_blocks[block].rapx_terminator().successors());
-        }
-    }
+    let after_read = mir_utils::reachable_from(
+        body,
+        body.basic_blocks[query.block]
+            .rapx_terminator()
+            .successors()
+            .collect(),
+    );
     if after_read.contains(&query.block) {
         return false;
     }
@@ -385,62 +476,44 @@ pub(super) fn source_is_abandoned<'tcx>(
             .map(|(_, location)| location)
             .filter(|location| after_read.contains(&location.block)),
     );
-    query.destination.is_some_and(|result| {
-        ancestor_borrows_precede_result_use(body, read, result, ancestor_borrows)
-    })
-}
-
-fn ancestor_borrows_precede_result_use(
-    body: &Body<'_>,
-    read: Location,
-    result: Local,
-    mut borrows: FxHashSet<Location>,
-) -> bool {
-    let mut block = read.block;
-    let mut result = ReadResult {
-        local: result,
-        used: false,
+    let Some(local) = query.destination else {
+        return false;
     };
-    let mut seen = FxHashSet::default();
-    while seen.insert(block) {
-        let data = &body.basic_blocks[block];
-        let successors: Vec<_> = data.rapx_terminator().successors().collect();
-        // Only the straight-line staging of the read result and sibling
-        // fields is modeled. A split or cleanup path needs a separate proof.
-        let [next] = successors.as_slice() else {
-            return false;
-        };
-        block = *next;
-        let data = &body.basic_blocks[block];
-        for statement_index in 0..=data.statements.len() {
-            let location = Location {
-                block,
-                statement_index,
-            };
-            if let Some(statement) = data.statements.get(statement_index) {
-                if let StatementKind::Assign(assign) = &statement.kind
-                    && let (dest, Rvalue::Use(Operand::Move(src), ..)) = &**assign
-                    && src.as_local() == Some(result.local)
-                    && let Some(local) = dest.as_local()
-                    && local.as_usize() > body.arg_count
-                {
-                    result.local = local;
+    let mut covered = FxHashSet::default();
+    for suffix in suffixes {
+        let mut result = ReadResult { local, used: false };
+        for &block in suffix {
+            let data = &body.basic_blocks[block];
+            for statement_index in 0..=data.statements.len() {
+                let location = Location {
+                    block,
+                    statement_index,
+                };
+                if let Some(statement) = data.statements.get(statement_index) {
+                    if let StatementKind::Assign(assign) = &statement.kind
+                        && let (dest, Rvalue::Use(Operand::Move(src), ..)) = &**assign
+                        && src.as_local() == Some(result.local)
+                        && let Some(local) = dest.as_local()
+                        && local.as_usize() > body.arg_count
+                    {
+                        result.local = local;
+                    } else {
+                        result.visit_statement(statement, location);
+                    }
                 } else {
-                    result.visit_statement(statement, location);
+                    result.visit_terminator(data.rapx_terminator(), location);
                 }
-            } else {
-                result.visit_terminator(data.rapx_terminator(), location);
-            }
-            if result.used {
-                return false;
-            }
-            borrows.remove(&location);
-            if borrows.is_empty() {
-                return true;
+                if ancestor_borrows.contains(&location) {
+                    if result.used {
+                        return false;
+                    }
+                    covered.insert(location);
+                }
             }
         }
     }
-    false
+    // A borrow on an unrepresented path (including unwind) needs more evidence.
+    covered == ancestor_borrows
 }
 
 struct ReadResult {

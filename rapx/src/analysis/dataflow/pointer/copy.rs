@@ -4,7 +4,7 @@ use crate::compat::MirTerminatorExt as _;
 use rustc_hir::{def::DefKind, def_id::DefId};
 use rustc_middle::{
     mir::{Body, Operand, StatementKind, TerminatorKind},
-    ty::{Mutability, TyCtxt, TyKind},
+    ty::{Mutability, Ty, TyCtxt, TyKind},
 };
 
 use crate::def_ids::{diagnostic_api, intrinsic_api};
@@ -116,4 +116,21 @@ fn argument_index(body: &Body<'_>, operand: &Operand<'_>) -> Option<usize> {
     }
     let local = place.local.as_usize();
     (local > 0 && local <= body.arg_count).then_some(local - 1)
+}
+
+/// Resolve a whole Box owner, including one held in ManuallyDrop.
+pub(crate) fn box_owner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    use crate::def_ids::{lang_api, type_ids};
+    let TyKind::Adt(adt, args) = ty.kind() else {
+        return None;
+    };
+    let owner = if lang_api::matches(tcx, adt.did(), lang_api::LangItem::ManuallyDrop) {
+        args.type_at(0)
+    } else {
+        ty
+    };
+    owner
+        .ty_adt_def()
+        .is_some_and(|adt| type_ids::is_std_box(adt.did()))
+        .then_some(owner)
 }

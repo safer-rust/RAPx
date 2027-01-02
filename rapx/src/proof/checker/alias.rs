@@ -5,7 +5,7 @@ use crate::compat::MirTerminatorExt as _;
 use crate::compat::TyKindRef as _;
 use crate::contract::Property;
 use crate::def_ids::type_ids;
-use crate::proof::alias::{VmAliasResult, check_alias_vm};
+use crate::proof::alias::check_alias_vm;
 use crate::proof::result::{CheckResult, UnknownReason};
 use crate::util::mir_utils;
 use crate::vm::origin::VmOriginKind;
@@ -113,14 +113,7 @@ impl PropertyChecker {
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
-        match check_alias_vm(vm_state, query, target) {
-            VmAliasResult::Proved => CheckResult::ProvedByRule,
-            VmAliasResult::Failed(reason) => {
-                crate::rap_debug!("Alias conflict: {reason}");
-                CheckResult::Failed
-            }
-            VmAliasResult::Unknown => CheckResult::Unknown(UnknownReason::Unimplemented),
-        }
+        check_alias_vm(vm_state, query, target, &self.suffixes)
     }
 
     pub(super) fn check_owning<'tcx>(

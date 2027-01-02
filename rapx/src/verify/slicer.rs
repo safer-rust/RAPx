@@ -10,6 +10,7 @@ mod rules;
 pub(crate) use relevance::bind_callsite_roots;
 
 use crate::analysis::dataflow::loop_access::scalar_value;
+use crate::analysis::dataflow::pointer_effect::{AliasProducer, alias_producer};
 use crate::compat::MirTerminatorExt as _;
 use crate::proof::loops::{LoopPlan, replay_scalar_checkpoint};
 use std::{
@@ -322,11 +323,23 @@ impl<'tcx> BackwardSlicer<'tcx> {
             let mut relevant = RelevantPlaces::from_property(property);
             if let Some(cs) = bind_checkpoint {
                 bind_callsite_roots(visitor.tcx, &mut relevant, cs);
-                if cs.kind == CheckpointKind::RawPtrDeref
-                    && property.contains_kind(contract::PropertyKind::Alias)
-                    && let Some(destination) = cs.destination
-                {
-                    relevant.insert_local(destination);
+                if property.contains_kind(contract::PropertyKind::Alias) {
+                    if cs.kind == CheckpointKind::RawPtrDeref
+                        && let Some(destination) = cs.destination
+                    {
+                        relevant.insert_local(destination);
+                    } else if matches!(
+                        cs.callee.and_then(|id| alias_producer(visitor.tcx, id)),
+                        Some(AliasProducer::OwnershipTransfer(_))
+                    ) {
+                        // The old pointer may also be held in an aggregate
+                        // that is not an argument of the transfer.
+                        for (local, decl) in body.local_decls.iter_enumerated() {
+                            if crate::util::mir_utils::needs_alias_tracking(visitor.tcx, decl.ty) {
+                                relevant.insert_local(local);
+                            }
+                        }
+                    }
                 }
             }
             let mut items = Vec::new();

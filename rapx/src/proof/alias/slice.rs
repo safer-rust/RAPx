@@ -1,10 +1,10 @@
 //! Identify writes that may conflict with a slice view along a path.
 
-pub(crate) use super::access::SliceWriteOverlap;
 mod slice_places;
 use super::access::{
-    SliceByteRange, call_write_conflict, place_is_raw_access_to_origin, slice_parts,
+    AccessOverlap, ByteRange, call_write_conflict, place_is_raw_access_to_any_origin,
 };
+use super::hazard::{AliasTrace, ViewSite};
 use crate::analysis::dataflow::alias_tree::AliasTree;
 use crate::analysis::dataflow::mir_effects::call_avoids_referent_access;
 use crate::analysis::dataflow::origin::resolve_mir_place_tree;
@@ -15,221 +15,249 @@ use crate::compat::TyKindRef as _;
 use crate::def_ids::{diagnostic_api, other_api, type_ids};
 use crate::util::mir_utils;
 use crate::util::mir_utils::{operand_mir_place, rvalue_any_place_matching};
+use crate::vm::VmExecutor;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{
-    BasicBlock, Body, Local, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
+    BasicBlock, Body, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty;
 use rustc_middle::ty::{TyCtxt, TyKind};
+use safety_tags::spec::{AccessEvent, AccessKind};
 use slice_places::{Origin, SlicePlaces};
+use std::collections::BTreeSet;
+use z3::ast::Bool;
 
-pub(crate) fn is_raw_slice_call<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    body: &Body<'tcx>,
-    block: BasicBlock,
-) -> bool {
-    slice_parts(tcx, body, block).is_some()
+impl<'tcx> ViewSite<'tcx> {
+    pub(crate) fn bind(
+        &self,
+        vm: &VmExecutor<'tcx>,
+        writes: &BTreeSet<AccessOverlap>,
+    ) -> AliasTrace {
+        let mut trace = AliasTrace::new(super::view_access(self.kind));
+        for write in writes {
+            let overlap = match write {
+                AccessOverlap::Confirmed => Some(Bool::from_bool(true)),
+                AccessOverlap::Unresolved => None,
+                AccessOverlap::NonEmptySlice => vm
+                    .local_in_function(self.caller, self.view)
+                    .and_then(|view| view.slice_metadata_len())
+                    .map(|len| len.gt(0)),
+            };
+            if let Some(overlaps) = overlap {
+                trace.events.push(AccessEvent {
+                    kind: AccessKind::Write,
+                    guard: Bool::from_bool(true),
+                    overlaps,
+                });
+            } else {
+                trace.incomplete = true;
+            }
+        }
+        trace
+    }
+
+    /// Find later uses for each certainty of a conflicting write.
+    pub(crate) fn explore(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        path: &[(usize, BasicBlock)],
+        call_index: usize,
+    ) -> Vec<(ViewUse, AccessOverlap)> {
+        let (caller, destination) = (self.caller, self.view);
+        let Some((pointer, length)) = self.slice else {
+            return Vec::new();
+        };
+        let body = tcx.optimized_mir(caller);
+        let mut candidates = Vec::new();
+        let blocks: Vec<_> = path.iter().map(|&(_, block)| block).collect();
+        let bindings = mir_utils::LocalBindings::collect_on_path(body, &blocks);
+        let tree = AliasTree::build_on_path(tcx, caller, &blocks, &bindings);
+        let item_size = mir_utils::pointee_ty(pointer.ty(body, tcx))
+            .and_then(|ty| mir_utils::layout_of_ty(tcx, caller, ty))
+            .map(|layout| i128::from(layout.size.bytes()));
+        let range = item_size.and_then(|size| {
+            ByteRange::new(
+                &tree,
+                pointer,
+                size.checked_mul(tree.constant_value(length)?)?,
+            )
+        });
+        let origin = operand_mir_place(pointer);
+        let address = origin.and_then(|place| tree.resolve_pointer_address(place.as_ref()));
+        let origin = origin.map(|place| resolve_mir_place_tree(&tree, place));
+        let nonempty_can_overlap = range.is_none()
+            && address.is_some()
+            && item_size.is_some_and(|size| size > 0)
+            && bindings.is_stable(destination, &[]);
+        use Origin::{MaybeSliceStart, MaybeView, Other, SliceStart, View};
+        let mut places = SlicePlaces::new(&tree, &bindings, address.as_ref());
+        // Record writes using the bindings at the write site, then wait for a later view use.
+        let mut pending = BTreeSet::new();
+        let mut seen_local_use = BTreeSet::new();
+        let mut observe_use = |site: ViewUse, pending: &BTreeSet<AccessOverlap>, definite: bool| {
+            for &overlap in pending {
+                let overlap = if definite {
+                    overlap
+                } else {
+                    AccessOverlap::Unresolved
+                };
+                if !matches!(site, ViewUse::Local(..)) || seen_local_use.insert(overlap) {
+                    candidates.push((site.clone(), overlap));
+                }
+            }
+        };
+        let classify = |pointer: rustc_middle::mir::PlaceRef<'tcx>,
+                        size: Option<i128>,
+                        same_origin,
+                        places: &SlicePlaces<'_>| {
+            if size == Some(0) {
+                return None;
+            }
+            let origin = places.pointer_origin(pointer);
+            match origin {
+                View => return None,
+                MaybeView | MaybeSliceStart => {
+                    return Some(AccessOverlap::Unresolved);
+                }
+                Other if tree.pointer_comes_from(pointer, destination) => return None,
+                _ => {}
+            }
+            let same_start = origin == SliceStart || places.has_slice_start(pointer);
+            let overlap = range.as_ref().and_then(|range| {
+                let offset = if same_start {
+                    0
+                } else {
+                    range.relative_offset(&tree, pointer)?
+                };
+                let size = size?;
+                Some(size > 0 && range.bytes > 0 && offset < range.bytes && offset > -size)
+            });
+            match overlap {
+                Some(true) => Some(AccessOverlap::Confirmed),
+                Some(false) => None,
+                None if nonempty_can_overlap && same_start && size.is_some_and(|size| size > 0) => {
+                    Some(AccessOverlap::NonEmptySlice)
+                }
+                None if same_start || same_origin => Some(AccessOverlap::Unresolved),
+                None => None,
+            }
+        };
+        for (index, &(position, block)) in path.iter().enumerate() {
+            let data = &body.basic_blocks[block];
+            let after_creation = index > call_index;
+            for (stmt_index, statement) in data.statements.iter().enumerate() {
+                match &statement.kind {
+                    StatementKind::Assign(assign) => {
+                        let (target, value) = assign.as_ref();
+                        if !pending.is_empty() {
+                            let uses = |origin| {
+                                places.access_origin(target.as_ref()) == origin
+                                    || rvalue_any_place_matching(value, &mut |place| {
+                                        let access = if matches!(
+                                            value,
+                                            Rvalue::Ref(..) | Rvalue::RawPtr(..)
+                                        ) {
+                                            places.address_use(place.as_ref())
+                                        } else {
+                                            places.access_origin(place.as_ref())
+                                        };
+                                        access == origin
+                                    })
+                            };
+                            if uses(View) {
+                                observe_use(ViewUse::Local(position, stmt_index), &pending, true);
+                            } else if uses(MaybeView) {
+                                observe_use(ViewUse::Local(position, stmt_index), &pending, false);
+                            }
+                        }
+                        if after_creation {
+                            let same_origin = place_is_raw_access_to_any_origin(
+                                target,
+                                origin.as_slice(),
+                                &tree,
+                                &body.local_decls,
+                            );
+                            if let Some((pointer, ProjectionElem::Deref)) =
+                                target.as_ref().last_projection()
+                            {
+                                let size =
+                                    mir_utils::layout_of_ty(tcx, caller, target.ty(body, tcx).ty)
+                                        .map(|layout| i128::from(layout.size.bytes()));
+                                if let Some(overlap) = classify(pointer, size, same_origin, &places)
+                                {
+                                    pending.insert(overlap);
+                                }
+                            } else if same_origin && places.access_origin(target.as_ref()) != View {
+                                pending.insert(AccessOverlap::Unresolved);
+                            }
+                        }
+                        places.assign(tcx, body, target, value);
+                    }
+                    StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                        places.clear_local(*local);
+                    }
+                    _ => {}
+                }
+            }
+            let terminator = &data.rapx_terminator().kind;
+            if !pending.is_empty() {
+                let (origin, site) = slice_terminator_use(
+                    tcx,
+                    caller,
+                    body,
+                    terminator,
+                    &places,
+                    position,
+                    data.statements.len(),
+                );
+                match origin {
+                    View => observe_use(site, &pending, true),
+                    MaybeView => observe_use(site, &pending, false),
+                    _ => {}
+                }
+            }
+            if after_creation
+                && let Some(overlap) =
+                    call_write_conflict(tcx, caller, terminator, &tree, |place, size| {
+                        let same_origin = origin.as_ref().is_some_and(|origin| {
+                            resolve_mir_place_tree(&tree, place).overlaps(origin)
+                        });
+                        let pointer = place.as_ref();
+                        let shares_root = range
+                            .as_ref()
+                            .and_then(|range| range.relative_offset(&tree, pointer))
+                            .is_some();
+                        classify(pointer, size, same_origin || shares_root, &places)
+                    })
+            {
+                pending.insert(overlap);
+            }
+            if matches!(terminator, TerminatorKind::Call { .. }) {
+                let origin = if index == call_index {
+                    View
+                } else {
+                    view_call_source(tcx, caller, body, terminator, |local| {
+                        places.pointer_origin(Place::from(local).as_ref()).is_view()
+                    })
+                    .map_or(Other, |local| {
+                        places.pointer_origin(Place::from(local).as_ref())
+                    })
+                };
+                places.apply_call(tcx, caller, body, terminator, origin, index);
+            }
+        }
+        candidates
+    }
 }
 
 #[derive(Clone)]
-pub(crate) enum SliceUse {
+pub(crate) enum ViewUse {
     Local(usize, usize),
     Call {
         position: usize,
         callee: DefId,
         view_args: Vec<usize>,
     },
-}
-
-/// Find later uses for each certainty of a conflicting write.
-pub(crate) fn slice_write_candidates<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    caller: DefId,
-    body: &Body<'tcx>,
-    path: &[(usize, BasicBlock)],
-    call_index: usize,
-    destination: Local,
-) -> impl Iterator<Item = (SliceUse, SliceWriteOverlap)> {
-    let mut candidates = Vec::new();
-    let Some((pointer, length)) = slice_parts(tcx, body, path[call_index].1) else {
-        return candidates.into_iter();
-    };
-    let blocks: Vec<_> = path.iter().map(|&(_, block)| block).collect();
-    let bindings = mir_utils::LocalBindings::collect_on_path(body, &blocks);
-    let tree = AliasTree::build_on_path(tcx, caller, &blocks, &bindings);
-    let range = SliceByteRange::from_parts(tcx, caller, body, pointer, length, &tree);
-    let origin = operand_mir_place(pointer);
-    let address = origin.and_then(|place| tree.resolve_pointer_address(place.as_ref()));
-    let origin = origin.map(|place| resolve_mir_place_tree(&tree, place));
-    let nonempty_can_overlap = range.is_none()
-        && address.is_some()
-        && mir_utils::pointee_ty(pointer.ty(body, tcx))
-            .and_then(|ty| mir_utils::layout_of_ty(tcx, caller, ty))
-            .is_some_and(|layout| layout.size.bytes() > 0)
-        && bindings.is_stable(destination, &[]);
-    use Origin::{MaybeSliceStart, MaybeView, Other, SliceStart, View};
-    let mut places = SlicePlaces::new(&tree, &bindings, address.as_ref());
-    // Record writes using the bindings at the write site, then wait for a later view use.
-    let mut pending = [false; 3];
-    let mut seen_local_use = [false; 3];
-    let mut observe_use = |site: SliceUse, pending: [bool; 3], definite: bool| {
-        for overlap in [
-            SliceWriteOverlap::Unresolved,
-            SliceWriteOverlap::NonEmptySlice,
-            SliceWriteOverlap::Confirmed,
-        ] {
-            if pending[overlap as usize] {
-                let overlap = if definite {
-                    overlap
-                } else {
-                    SliceWriteOverlap::Unresolved
-                };
-                if matches!(site, SliceUse::Local(..)) {
-                    if seen_local_use[overlap as usize] {
-                        continue;
-                    }
-                    seen_local_use[overlap as usize] = true;
-                }
-                candidates.push((site.clone(), overlap));
-            }
-        }
-    };
-    let classify = |pointer: rustc_middle::mir::PlaceRef<'tcx>,
-                    size: Option<i128>,
-                    same_origin,
-                    places: &SlicePlaces<'_>| {
-        if size == Some(0) {
-            return None;
-        }
-        let origin = places.pointer_origin(pointer);
-        match origin {
-            View => return None,
-            MaybeView | MaybeSliceStart => {
-                return Some(SliceWriteOverlap::Unresolved);
-            }
-            Other if tree.pointer_comes_from(pointer, destination) => return None,
-            _ => {}
-        }
-        let same_start = origin == SliceStart || places.has_slice_start(pointer);
-        let overlap = range.as_ref().and_then(|range| {
-            if same_start {
-                Some(size? > 0 && !range.is_empty())
-            } else {
-                range.overlaps(&tree, pointer, true, || size)
-            }
-        });
-        match overlap {
-            Some(true) => Some(SliceWriteOverlap::Confirmed),
-            Some(false) => None,
-            None if nonempty_can_overlap && same_start && size.is_some_and(|size| size > 0) => {
-                Some(SliceWriteOverlap::NonEmptySlice)
-            }
-            None if same_start || same_origin => Some(SliceWriteOverlap::Unresolved),
-            None => None,
-        }
-    };
-    for (index, &(position, block)) in path.iter().enumerate() {
-        let data = &body.basic_blocks[block];
-        let after_creation = index > call_index;
-        for (stmt_index, statement) in data.statements.iter().enumerate() {
-            match &statement.kind {
-                StatementKind::Assign(assign) => {
-                    let (target, value) = assign.as_ref();
-                    if pending.iter().any(|&overlap| overlap) {
-                        let uses = |origin| {
-                            places.access_origin(target.as_ref()) == origin
-                                || rvalue_any_place_matching(value, &mut |place| {
-                                    let access =
-                                        if matches!(value, Rvalue::Ref(..) | Rvalue::RawPtr(..)) {
-                                            places.address_use(place.as_ref())
-                                        } else {
-                                            places.access_origin(place.as_ref())
-                                        };
-                                    access == origin
-                                })
-                        };
-                        if uses(View) {
-                            observe_use(SliceUse::Local(position, stmt_index), pending, true);
-                        } else if uses(MaybeView) {
-                            observe_use(SliceUse::Local(position, stmt_index), pending, false);
-                        }
-                    }
-                    if after_creation
-                        && let Some((pointer, ProjectionElem::Deref)) =
-                            target.as_ref().last_projection()
-                    {
-                        let size = mir_utils::layout_of_ty(tcx, caller, target.ty(body, tcx).ty)
-                            .map(|layout| i128::from(layout.size.bytes()));
-                        let same_origin = origin.as_ref().is_some_and(|origin| {
-                            place_is_raw_access_to_origin(target, origin, &tree, &body.local_decls)
-                        });
-                        if let Some(overlap) = classify(pointer, size, same_origin, &places) {
-                            pending[overlap as usize] = true;
-                        }
-                    } else if after_creation
-                        && origin.as_ref().is_some_and(|origin| {
-                            place_is_raw_access_to_origin(target, origin, &tree, &body.local_decls)
-                        })
-                        && places.access_origin(target.as_ref()) != View
-                    {
-                        pending[SliceWriteOverlap::Unresolved as usize] = true;
-                    }
-
-                    places.assign(tcx, body, target, value);
-                }
-                StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
-                    places.clear_local(*local);
-                }
-                _ => {}
-            }
-        }
-        let terminator = &data.rapx_terminator().kind;
-        if pending.iter().any(|&overlap| overlap) {
-            let (origin, site) = slice_terminator_use(
-                tcx,
-                caller,
-                body,
-                terminator,
-                &places,
-                position,
-                data.statements.len(),
-            );
-            match origin {
-                View => observe_use(site, pending, true),
-                MaybeView => observe_use(site, pending, false),
-                _ => {}
-            }
-        }
-        if after_creation
-            && let Some(overlap) =
-                call_write_conflict(tcx, caller, terminator, &tree, |place, size| {
-                    let same_origin = origin.as_ref().is_some_and(|origin| {
-                        resolve_mir_place_tree(&tree, place).overlaps(origin)
-                    });
-                    let pointer = place.as_ref();
-                    let shares_root = range
-                        .as_ref()
-                        .is_some_and(|range| range.shares_root(&tree, pointer));
-                    classify(pointer, size, same_origin || shares_root, &places)
-                })
-        {
-            pending[overlap as usize] = true;
-        }
-        if matches!(terminator, TerminatorKind::Call { .. }) {
-            let origin = if index == call_index {
-                View
-            } else {
-                view_call_source(tcx, caller, body, terminator, |local| {
-                    places.pointer_origin(Place::from(local).as_ref()).is_view()
-                })
-                .map_or(Other, |local| {
-                    places.pointer_origin(Place::from(local).as_ref())
-                })
-            };
-            places.apply_call(tcx, caller, body, terminator, origin, index);
-        }
-    }
-    candidates.into_iter()
 }
 
 /// Classify a use of slice data separately from a use of the reference or its owner.
@@ -241,8 +269,8 @@ fn slice_terminator_use<'tcx>(
     places: &SlicePlaces<'_>,
     position: usize,
     statement: usize,
-) -> (Origin, SliceUse) {
-    let site = SliceUse::Local(position, statement);
+) -> (Origin, ViewUse) {
+    let site = ViewUse::Local(position, statement);
     let drop_use = |place: &Place<'tcx>, ty| {
         if places.view_use(place.as_ref()).is_view() && drop_may_access_data(tcx, caller, ty) {
             Origin::MaybeView
@@ -305,7 +333,7 @@ fn slice_terminator_use<'tcx>(
                 if !view_args.is_empty() {
                     return (
                         Origin::View,
-                        SliceUse::Call {
+                        ViewUse::Call {
                             position,
                             callee,
                             view_args,
