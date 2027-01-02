@@ -47,6 +47,15 @@ sound_tests_multi! {
         "sound_view_as_array",
         "sound_view_arrays_as_elements",
     ],
+    init_std_sound_14: "verify_units/init/init_std_sound_14" => [
+        "sound_bools_as_bytes",
+        "sound_elements_as_array",
+        "sound_value_as_cell",
+        "sound_struct_as_first_field",
+        "sound_checked_byte_as_bool",
+        "sound_promised_view",
+        "sound_promised_align_to",
+    ],
 }
 
 #[test]
@@ -130,6 +139,23 @@ unsound_tests_multi! {
         "unsound_view_as_array" => "Init",
         "unsound_view_arrays_as_elements" => "Init",
     ],
+}
+
+#[test]
+fn init_std_unsound_26() {
+    let output = run_with_args("verify_units/init/init_std_unsound_26", CMD_VERIFY_TARGETED);
+    for function in [
+        "unsound_bytes_as_bools",
+        "unsound_integer_as_char",
+        "unsound_second_field_as_bool",
+        "unsound_padding_as_bytes",
+        "unsound_view_after_write",
+        "unsound_promised_view_after_write",
+    ] {
+        assert_unproved_exclusive(&output, function, &["Init"]);
+    }
+    // Some choices of the two types are valid.
+    assert_function_result(&output, "unsound_generic_view", "UNKNOWN");
 }
 
 // Regression for #335: aggregate validity does not initialize every byte.

@@ -108,6 +108,13 @@ impl<'tcx> VmExecutor<'tcx> {
         if !matches!(source_ty.kind(), TyKind::Slice(_)) {
             return;
         }
+        // The call requires the source to hold valid values of the middle's type.
+        if let Some(middle) = self.field_value(destination, &[1])
+            && let Some(ty) = mir_utils::pointee_ty(middle.ty).and_then(|ty| ty.builtin_index())
+        {
+            let root = self.root_alloc(source_id);
+            self.content_mut(root).facts.subslice_transmute_to = Some(ty);
+        }
         let source_bytes = self.access_bytes(source, Some(source_ty), self.int(1));
         if !self.has_bounded_range(source_id, &source.z3_term, &source_bytes) {
             return;

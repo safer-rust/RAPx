@@ -2,6 +2,7 @@
 
 pub(crate) mod initialization;
 pub(crate) mod range;
+mod valid_view;
 mod valid_write;
 mod value_copies;
 mod whole_copy;
@@ -80,13 +81,13 @@ impl MemoryContent<'_> {
         self.typed_facts.clear();
         self.copied_prefix = None;
         self.facts.written_pointee_ty = None;
+        self.facts.subslice_transmute_to = None;
     }
 
     pub(super) fn forget_values(&mut self) {
         self.clear_write_evidence();
         self.element_facts = Default::default();
         self.invalidate_value_views();
-        self.facts.subslice_transmute_to = None;
     }
 }
 

@@ -99,19 +99,8 @@ impl<'tcx> VmExecutor<'tcx> {
                 ) else {
                     return self.holds_type(storage, written);
                 };
-                let start = offset.rem(self.int(size)).simplify();
-                self.aggregate_field_tys(storage)
-                    .into_iter()
-                    .enumerate()
-                    .find_map(|(index, field)| {
-                        let within = &start - self.int(self.field_offset_in_bytes(storage, index)?);
-                        let end = &within + count * self.int(width);
-                        self.path_implies(&Bool::and(&[
-                            &within.ge(&self.int(0)),
-                            &end.le(&self.int(self.known_size_of_ty(field)?)),
-                        ]))
-                        .then_some((field, within))
-                    })
+                let bytes = count * self.int(width);
+                self.field_around(storage, size, offset, &bytes)
                     .is_some_and(|(field, within)| {
                         self.accepts_write(field, &within, written, value, count)
                     })
@@ -120,9 +109,33 @@ impl<'tcx> VmExecutor<'tcx> {
         }
     }
 
+    /// The field of `ty` that contains the `bytes` from `offset` on, and where they
+    /// start in it.
+    pub(super) fn field_around(
+        &self,
+        ty: Ty<'tcx>,
+        size: u64,
+        offset: &Int,
+        bytes: &Int,
+    ) -> Option<(Ty<'tcx>, Int)> {
+        let start = offset.rem(self.int(size)).simplify();
+        self.aggregate_field_tys(ty)
+            .into_iter()
+            .enumerate()
+            .find_map(|(index, field)| {
+                let within = &start - self.int(self.field_offset_in_bytes(ty, index)?);
+                let end = &within + bytes;
+                self.path_implies(&Bool::and(&[
+                    &within.ge(&self.int(0)),
+                    &end.le(&self.int(self.known_size_of_ty(field)?)),
+                ]))
+                .then_some((field, within))
+            })
+    }
+
     /// The type whose values fill storage of type `ty`: the element of a sequence
     /// and the content of a transparent wrapper.
-    fn stored_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+    pub(super) fn stored_ty(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
         let mut ty = self.resolve_alias(ty);
         while let Some(inner) = ty.builtin_index().or_else(|| self.transparent_field_ty(ty)) {
             ty = self.resolve_alias(inner);
@@ -131,7 +144,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Whether some initialized bytes are not a value of `ty`.
-    fn restricts_bits(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn restricts_bits(&self, ty: Ty<'tcx>) -> bool {
         let ty = self.resolve_alias(ty);
         match ty.kind_ref() {
             TyKind::Int(_)
@@ -150,7 +163,7 @@ impl<'tcx> VmExecutor<'tcx> {
     }
 
     /// Whether a value of type `ty` can hold a `part` without a pointer between.
-    fn holds_type(&self, ty: Ty<'tcx>, part: Ty<'tcx>) -> bool {
+    pub(super) fn holds_type(&self, ty: Ty<'tcx>, part: Ty<'tcx>) -> bool {
         let ty = self.stored_ty(ty);
         ty == part
             || match ty.kind_ref() {
