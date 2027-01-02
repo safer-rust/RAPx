@@ -696,7 +696,24 @@ impl PropertyChecker {
 
         // Only prove a symbolic count is zero when the storage facts
         // alone do not establish initialization for the requested range.
-        let result = self.check_init_storage(vm_state, query, property, value, contract_ty, count);
+        let mut result = self.check_init_storage(
+            vm_state,
+            query,
+            property,
+            value.clone(),
+            contract_ty,
+            count.clone(),
+        );
+        // Initialized bytes may still not be values of the requested type.
+        if result.is_proved()
+            && let Some(ty) = value.access_ty(contract_ty)
+        {
+            match vm_state.holds_valid(&value, ty, &count) {
+                Some(true) => {}
+                Some(false) => result = CheckResult::Failed,
+                None => result = CheckResult::Unknown(UnknownReason::UnsupportedProperty),
+            }
+        }
         if !result.is_proved() && empty.as_bool().is_none() && vm_state.path_implies(&empty) {
             return CheckResult::ProvedBySmt;
         }

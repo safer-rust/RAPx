@@ -568,26 +568,22 @@ impl<'tcx> VmExecutor<'tcx> {
                 let src = property.try_type_arg_at(0);
                 let dst = property.try_type_arg_at(1);
                 if let (Some(src), Some(dst)) = (src, dst) {
-                    // `SubsliceTransmute::<[T], [U]>()` licenses re-interpretation into
-                    // the *element* type `U` (the `[U]` slice wrapper unwraps).
-                    let dst_elem = match dst.kind_ref() {
-                        rustc_middle::ty::TyKind::Slice(e) => *e,
-                        _ => dst,
-                    };
-                    // Find the entry parameter whose pointee slice is `src`
-                    // (e.g. `slice: &[T]` for `SubsliceTransmute::<[T], [U]>()`) and
-                    // mark its data allocation.
+                    // `SubsliceTransmute::<[T], [U]>()` names the element types `T` and `U`.
+                    // Find the entry parameter that is a slice of `T` (e.g.
+                    // `slice: &[T]`) and mark its data allocation.
                     let arg_count = self.frame_body().arg_count;
                     for local_idx in 1..=arg_count {
                         let local = Local::from_usize(local_idx);
                         if let Some(val) = self.local_value(local).cloned() {
                             let is_match = match val.ty.kind_ref() {
-                                rustc_middle::ty::TyKind::Ref(_, inner, _) => *inner == src,
+                                rustc_middle::ty::TyKind::Ref(_, inner, _) => {
+                                    inner.builtin_index() == Some(src)
+                                }
                                 _ => false,
                             };
                             if is_match && let Some(prov) = &val.provenance {
                                 self.content_mut(prov.alloc_id).facts.subslice_transmute_to =
-                                    Some(dst_elem);
+                                    Some(dst);
                             }
                         }
                     }
