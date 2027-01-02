@@ -288,7 +288,7 @@ pub(crate) const Z3_CONVERSION_RLIMIT: u32 = 50_000;
 pub(crate) const Z3_DIVISION_RLIMIT: u32 = 3_000_000;
 
 /// Cooperative time budget for one verification target, in seconds.
-pub(crate) const VERIFY_TARGET_TIMEOUT_SECS: u64 = 60;
+pub(crate) const VERIFY_TARGET_TIMEOUT_SECS: u64 = 120;
 
 /// Interval between progress messages during a verification phase.
 pub(crate) const VERIFY_PROGRESS_INTERVAL_SECS: u64 = 5;

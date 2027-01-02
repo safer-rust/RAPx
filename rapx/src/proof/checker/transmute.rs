@@ -19,7 +19,7 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         use safety_tags::{layout::Bits, spec::ValidTransmute};
-        let Some(args) = safety_tags::spec::ValidTransmuteArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::ValidTransmute::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let src = vm_state.instantiate_callsite_ty(query, args.from);
@@ -41,7 +41,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::TraitArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::Trait::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let (ty, trait_name) = (args.t, args.bound);
@@ -72,7 +72,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::SubsliceTransmuteArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::SubsliceTransmute::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let src = vm_state.instantiate_callsite_ty(query, args.from);

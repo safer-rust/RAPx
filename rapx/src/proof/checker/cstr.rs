@@ -42,7 +42,7 @@ impl PropertyChecker {
     ) -> CheckResult {
         let solver = Solver::new();
         vm_state.assert_all(&solver);
-        let Some(args) = safety_tags::spec::ValidCStringArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::ValidCString::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let Some(target) = args.target().expr() else {

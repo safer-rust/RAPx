@@ -11,7 +11,7 @@ pub(crate) fn query_binding<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
     property: &'a Property<'tcx>,
 ) -> Option<(DefId, Vec<&'a contract::ContractPlace>)> {
-    let args = safety_tags::spec::ValidNumArgs::from_property(property)?;
+    let args = safety_tags::spec::ValidNum::from_property(property)?;
     let [condition] = args.condition else {
         return None;
     };

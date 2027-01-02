@@ -42,7 +42,7 @@ pub(crate) enum RustPredicate<'a, 'tcx> {
 
 impl<'a, 'tcx> RustPredicate<'a, 'tcx> {
     pub(crate) fn from_property(tcx: TyCtxt<'tcx>, property: &'a Property<'tcx>) -> Option<Self> {
-        let args = safety_tags::spec::ValidNumArgs::from_property(property)?;
+        let args = safety_tags::spec::ValidNum::from_property(property)?;
         let [condition] = args.condition else {
             return None;
         };

@@ -17,7 +17,7 @@ use rustc_middle::{
 };
 
 use safety_tags::ownership::{Origin, Ownership, Storage};
-use safety_tags::spec::{Owning, PtrFrom, WritableArgs};
+use safety_tags::spec::{Owning, PtrFrom, Writable};
 
 use super::PropertyChecker;
 
@@ -29,7 +29,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = WritableArgs::from_property(property) else {
+        let Some(args) = Writable::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
         let Some(value) = args
@@ -64,7 +64,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::PtrFromArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::PtrFrom::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
         let Some(owner) = query
@@ -109,7 +109,7 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         let Some(target) =
-            safety_tags::spec::AliasArgs::from_property(property).and_then(|args| args.p.expr())
+            safety_tags::spec::Alias::from_property(property).and_then(|args| args.p.expr())
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -129,7 +129,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(value) = safety_tags::spec::OwningArgs::from_property(property)
+        let Some(value) = safety_tags::spec::Owning::from_property(property)
             .and_then(|args| args.target().expr())
             .and_then(|p| vm_state.callsite_contract_target_expr(&query.args, p))
         else {

@@ -356,7 +356,7 @@ impl PropertyChecker {
                 let false_guard = match disjunct.kind() {
                     Some(PropertyKind::Size | PropertyKind::Trait) => true,
                     Some(PropertyKind::Unwrap) if matches!(result, CheckResult::Failed) => {
-                        safety_tags::spec::UnwrapArgs::from_property(disjunct)
+                        safety_tags::spec::Unwrap::from_property(disjunct)
                             .and_then(|args| {
                                 let value = vm_state.callsite_contract_target_expr(
                                     &query.args,

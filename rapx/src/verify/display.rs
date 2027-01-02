@@ -703,7 +703,7 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
             };
             let mut line = format!("          {conn}{tag} | {}", result.label());
             if matches!(result, CheckResult::Unknown(UnknownReason::Unimplemented))
-                && let Some(args) = safety_tags::spec::ValidNumArgs::from_property(property)
+                && let Some(args) = safety_tags::spec::ValidNum::from_property(property)
                 && args.condition.iter().any(|pred| {
                     [&pred.lhs, &pred.rhs].into_iter().any(|expr| {
                         matches!(

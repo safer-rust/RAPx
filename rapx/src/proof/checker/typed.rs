@@ -16,7 +16,7 @@ use crate::vm::state::VmExecutor;
 use rustc_middle::mir::{ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind, TypeVisitableExt, layout::ValidityRequirement};
 use safety_tags::spec::{
-    Allocated, ElementCount, FieldWrapper, PayloadAccess, SizeArgs, StoredType, StructField,
+    Allocated, ElementCount, FieldWrapper, PayloadAccess, Size, StoredType, StructField,
     StructFields, Typed, TypedEvidence,
 };
 use z3::{
@@ -292,26 +292,21 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::UninitArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::Uninit::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::UnsupportedProperty);
         };
-        CheckResult::from_evidence(args.check(|ty| {
-            let ty = vm.instantiate_callsite_ty(query, *ty);
-            if self.is_generic_ty(ty) || ty.has_escaping_bound_vars() {
-                return None;
-            }
-            let env = crate::compat::typing_env_post_analysis(vm.tcx, query.caller);
-            // Check the actual uninitialized representation. The intrinsic's
-            // mitigation may fill bytes with 0x01 and accept invalid values.
-            mir_utils::catch_panic(|| {
-                vm.tcx.check_validity_requirement((
-                    ValidityRequirement::Uninit,
-                    env.as_query_input(ty),
-                ))
-            })
-            .ok()?
-            .ok()
-        }))
+        let ty = vm.instantiate_callsite_ty(query, args.t);
+        if self.is_generic_ty(ty) || ty.has_escaping_bound_vars() {
+            return CheckResult::Unknown(UnknownReason::Unimplemented);
+        }
+        let env = crate::compat::typing_env_post_analysis(vm.tcx, query.caller);
+        // Check the actual uninitialized representation. The intrinsic's
+        // mitigation may fill bytes with 0x01 and accept invalid values.
+        let validity = mir_utils::catch_panic(|| {
+            vm.tcx
+                .check_validity_requirement((ValidityRequirement::Uninit, env.as_query_input(ty)))
+        });
+        CheckResult::from_evidence(validity.ok().and_then(Result::ok))
     }
 
     pub(super) fn check_size<'tcx>(
@@ -320,7 +315,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(declared) = SizeArgs::from_property(property) else {
+        let Some(declared) = Size::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let resolved_ty = vm_state.instantiate_callsite_ty(query, declared.t);
@@ -369,7 +364,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = safety_tags::spec::NoPaddingArgs::from_property(property).map(|args| args.t)
+        let Some(ty) = safety_tags::spec::NoPadding::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };

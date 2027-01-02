@@ -20,7 +20,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = safety_tags::spec::ContainNoTypeArgs::from_property(property) else {
+        let Some(args) = safety_tags::spec::ContainNoType::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let negatives: Vec<_> = args.excluded.into_iter().map(str::to_owned).collect();
@@ -34,7 +34,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = safety_tags::spec::NoRawPtrArgs::from_property(property).map(|args| args.t)
+        let Some(ty) = safety_tags::spec::NoRawPtr::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -48,8 +48,7 @@ impl PropertyChecker {
         _query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) =
-            safety_tags::spec::NoInternalMutArgs::from_property(property).map(|args| args.t)
+        let Some(ty) = safety_tags::spec::NoInternalMut::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -65,7 +64,7 @@ impl PropertyChecker {
         property: &Property<'tcx>,
     ) -> CheckResult {
         let Some(ty) =
-            safety_tags::spec::UniInternalMutArgs::from_property(property).map(|args| args.t)
+            safety_tags::spec::UniInternalMut::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -81,8 +80,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) =
-            safety_tags::spec::AtomicUpdateArgs::from_property(property).map(|args| args.t)
+        let Some(ty) = safety_tags::spec::AtomicUpdate::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
@@ -97,7 +95,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(ty) = safety_tags::spec::RefSendArgs::from_property(property).map(|args| args.t)
+        let Some(ty) = safety_tags::spec::RefSend::from_property(property).map(|args| args.t)
         else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };

@@ -370,7 +370,7 @@ impl<'tcx> VmExecutor<'tcx> {
     fn is_declared_copyable(&self, ty: Ty<'tcx>, owner: DefId) -> bool {
         let is_copyable = |property: &Property<'tcx>| {
             property.kind() == Some(PropertyKind::Trait)
-                && safety_tags::spec::TraitArgs::from_property(property).is_some_and(|args| {
+                && safety_tags::spec::Trait::from_property(property).is_some_and(|args| {
                     args.t == ty && matches!(args.bound, "Copy" | "TrivialClone")
                 })
         };

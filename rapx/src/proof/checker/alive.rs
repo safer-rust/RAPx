@@ -26,7 +26,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = AliveArgs::from_property(property) else {
+        let Some(args) = Alive::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let (pointer, lifetime) = match args {

@@ -11,7 +11,7 @@ use crate::proof::result::{CheckResult, UnknownReason};
 use crate::vm::query_context::QueryContext;
 use crate::vm::state::VmExecutor;
 use rustc_middle::mir::Operand;
-use safety_tags::spec::{UnwrapArgs, ValidNum, ValidNumArgs, ValidSimdMask};
+use safety_tags::spec::{Unwrap, ValidNum, ValidSimdMask};
 use z3::{
     SatResult, Solver, Tactic,
     ast::{Ast, Bool, Int},
@@ -27,7 +27,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(matches) = UnwrapArgs::from_property(property).and_then(|args| {
+        let Some(matches) = Unwrap::from_property(property).and_then(|args| {
             let value = vm.callsite_contract_target_expr(&query.args, args.value.expr()?)?;
             vm.unwrap_condition(&value, args.variant)
         }) else {
@@ -131,7 +131,7 @@ impl PropertyChecker {
                 disjuncts.push(vm_state.index_contract_condition(disjunct, Some(query))?);
                 continue;
             }
-            let args = ValidNumArgs::from_property(disjunct)?;
+            let args = ValidNum::from_property(disjunct)?;
             let mut conjuncts = Vec::with_capacity(args.condition.len());
             for pred in args.condition {
                 conjuncts.push(self.numeric_condition(vm_state, Some(query), pred)?);
@@ -171,7 +171,7 @@ impl PropertyChecker {
         for bound in vm_state.size_upper_bounds() {
             solver.assert(&bound);
         }
-        if let Some(args) = ValidNumArgs::from_property(property) {
+        if let Some(args) = ValidNum::from_property(property) {
             let predicates = args.condition;
             for pred in predicates {
                 match self.eval_numeric_predicate(vm_state, &solver, Some(query), pred) {
@@ -259,7 +259,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> Option<Bool> {
-        let predicates = ValidNumArgs::from_property(property)?.condition;
+        let predicates = ValidNum::from_property(property)?.condition;
         let terms = predicates
             .iter()
             .map(|pred| self.numeric_condition(vm, Some(query), pred))

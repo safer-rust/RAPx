@@ -10,8 +10,8 @@ use rustc_middle::{
 };
 use safety_tags::logic::slice::{self, SliceIndexKind};
 use safety_tags::spec::{
-    InBound, IndexInBound, IndexInBoundArgs, IndicesDisjoint, IndicesDisjointArgs, IndicesInBound,
-    IndicesInBoundArgs, NonOverlap, SliceOffset, SliceResult, SliceSelection,
+    InBound, IndexInBound, IndicesDisjoint, IndicesInBound, NonOverlap, SliceOffset, SliceResult,
+    SliceSelection,
 };
 use z3::{
     FuncDecl, Sort,
@@ -853,7 +853,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) -> Option<Bool> {
         match property.kind()? {
             PropertyKind::IndexInBound => {
-                let args = IndexInBoundArgs::from_property(property)?;
+                let args = IndexInBound::from_property(property)?;
                 let (ty, index) = self.referenced_index(args.index, query)?;
                 self.index_in_bound(
                     ty,
@@ -863,7 +863,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 )
             }
             PropertyKind::IndicesDisjoint => {
-                let args = IndicesDisjointArgs::from_property(property)?;
+                let args = IndicesDisjoint::from_property(property)?;
                 let (ty, left) = self.referenced_index(args.left, query)?;
                 let (other, right) = self.referenced_index(args.right, query)?;
                 (ty == other).then_some(())?;
@@ -898,7 +898,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 (indices, len, Some(prefix))
             }
             _ => {
-                let args = IndicesInBoundArgs::from_property(property)?;
+                let args = IndicesInBound::from_property(property)?;
                 (args.indices, args.len, None)
             }
         };

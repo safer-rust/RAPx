@@ -119,7 +119,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let evidence = safety_tags::spec::OpenedArgs::from_property(property)
+        let evidence = safety_tags::spec::Opened::from_property(property)
             .and_then(|args| vm.callsite_contract_target_expr(&query.args, args.fd.expr()?))
             .filter(|fd| matches!(fd.ty.kind(), TyKind::Int(_)))
             .and_then(|fd| {
@@ -137,7 +137,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let evidence = safety_tags::spec::PinnedArgs::from_property(property)
+        let evidence = safety_tags::spec::Pinned::from_property(property)
             .and_then(|args| vm.callsite_contract_target_expr(&query.args, args.p.expr()?))
             .filter(|ptr| ptr.ty.is_raw_ptr())
             .and_then(|ptr| {

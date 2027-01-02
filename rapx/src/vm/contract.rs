@@ -14,8 +14,7 @@ use safety_tags::formula;
 use safety_tags::formula::MemoryLogic;
 use safety_tags::predicate::AddressPredicate;
 use safety_tags::spec::{
-    InBound, Init, NonOverlapArgs, SizeArgs, UnwrapArgs, ValidCStringArgs, ValidNum, ValidNumArgs,
-    ValidStringArgs,
+    InBound, Init, NonOverlap, Size, Unwrap, ValidCString, ValidNum, ValidString,
 };
 use safety_tags::strings::{CStrInput, Utf8Input};
 use z3::ast::{Ast, Bool, Int};
@@ -142,7 +141,7 @@ impl<'tcx> VmExecutor<'tcx> {
         for disjunct in others {
             // A symbolic layout may first occur in a guard. Intern its
             // size before the read-only formula lookup.
-            if let Some(args) = SizeArgs::from_property(disjunct)
+            if let Some(args) = Size::from_property(disjunct)
                 && !matches!(
                     args.t.kind(),
                     TyKind::Slice(_) | TyKind::Str | TyKind::Dynamic(..)
@@ -229,10 +228,10 @@ impl<'tcx> VmExecutor<'tcx> {
             }
             Property::Atom(atom) if atom.kind == PropertyKind::Unwrap => {
                 let value = self.contract_target_value(property)?;
-                self.unwrap_condition(&value, UnwrapArgs::from_property(property)?.variant)
+                self.unwrap_condition(&value, Unwrap::from_property(property)?.variant)
             }
             Property::Atom(atom) if atom.kind == PropertyKind::ValidNum => {
-                let terms = ValidNumArgs::from_property(property)?
+                let terms = ValidNum::from_property(property)?
                     .condition
                     .iter()
                     .map(|p| self.eval_validnum_fact(p))
@@ -247,7 +246,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 {
                     return None;
                 }
-                let args = SizeArgs::from_property(property)?;
+                let args = Size::from_property(property)?;
                 let expected = self.eval_contract_expr_simple(args.bytes)?;
                 if let Some(bytes) = expected.simplify().as_u64()
                     && !self.contract_size_possible(args.t, bytes)
@@ -595,14 +594,14 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PropertyKind::ValidCString => {
-                if let Some(args) = ValidCStringArgs::from_property(property)
+                if let Some(args) = ValidCString::from_property(property)
                     && let Some(input) = args.input(|n| self.eval_contract_expr_simple(n))
                 {
                     self.assert_valid_cstr_fact(property, input);
                 }
             }
             PropertyKind::ValidString => {
-                let Some(args) = ValidStringArgs::from_property(property) else {
+                let Some(args) = ValidString::from_property(property) else {
                     return;
                 };
                 let range = match args.input(|n| self.eval_contract_expr_simple(n)) {
@@ -631,7 +630,7 @@ impl<'tcx> VmExecutor<'tcx> {
                 }
             }
             PropertyKind::ValidNum => {
-                if let Some(args) = ValidNumArgs::from_property(property) {
+                if let Some(args) = ValidNum::from_property(property) {
                     for pred in args.condition {
                         if let Some(condition) = self.eval_validnum_fact(pred) {
                             self.push_path_constraint(condition);
@@ -1026,7 +1025,7 @@ impl<'tcx> VmExecutor<'tcx> {
 
     /// Keep range facts about the current field values, including their variant guards.
     fn non_overlapping_pointer_ranges(&self, property: &Property<'tcx>) -> Option<Bool> {
-        let pair = NonOverlapArgs::from_property(property)?.pointers()?;
+        let pair = NonOverlap::from_property(property)?.pointers()?;
         let (
             PropertyArg::Expr(ContractExpr::Place(first)),
             PropertyArg::Expr(ContractExpr::Place(second)),
@@ -1158,7 +1157,7 @@ impl<'tcx> VmExecutor<'tcx> {
     ) {
         let invariants = self.declared_invariants(pointee_ty);
         for inv in &invariants {
-            let Some(args) = ValidNumArgs::from_property(inv) else {
+            let Some(args) = ValidNum::from_property(inv) else {
                 continue;
             };
             for pred in args.condition {

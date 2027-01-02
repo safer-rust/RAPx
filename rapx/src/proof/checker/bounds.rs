@@ -17,7 +17,7 @@ use crate::vm::query_context::QueryContext;
 use crate::vm::state::{OffsetKind, VmExecutor, VmValue};
 use rustc_middle::{mir::Operand, ty::TyKind};
 use safety_tags::formula::MemoryLogic;
-use safety_tags::spec::{InBound, InBoundArgs, NonOverlap, NonOverlapArgs, SliceResult};
+use safety_tags::spec::{InBound, InBoundArgs, NonOverlap, SliceResult};
 use z3::{
     SatResult, Solver,
     ast::{Ast, Bool, Int},
@@ -174,7 +174,7 @@ impl PropertyChecker {
         vm_state.assert_symbolic_index_bounds(&solver);
 
         if matches!(
-            InBoundArgs::from_property(property),
+            InBound::from_property(property),
             Some(InBoundArgs::Slice(_))
         ) {
             vm_state.assert_all(&solver);
@@ -375,7 +375,7 @@ impl PropertyChecker {
         query: &QueryContext<'tcx>,
         property: &Property<'tcx>,
     ) -> CheckResult {
-        let Some(args) = NonOverlapArgs::from_property(property) else {
+        let Some(args) = NonOverlap::from_property(property) else {
             return CheckResult::Unknown(UnknownReason::Unimplemented);
         };
         let Some(pair) = args.pointers() else {
