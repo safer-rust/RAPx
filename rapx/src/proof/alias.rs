@@ -30,9 +30,7 @@ use crate::vm::state::{AllocKind, OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Mutability, Operand, ProjectionElem, Rvalue, StatementKind};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{
-    Access, Alias, AliasResult, BorrowFacts, ReadEffect, ReferenceView, TransferEffect,
-};
+use safety_tags::spec::{Access, Alias, AliasResult, BorrowRelation, ReadEffect, TransferEffect};
 use z3::ast::{Ast, Bool, Int};
 
 /// Result of an Alias check using VM state.
@@ -82,10 +80,7 @@ fn flow_xor_violation<'tcx>(
     let origin_place = mir_utils::operand_mir_place(origin_arg)?;
     let origin_local = origin_place.local;
     let origin_alloc = origin_val.provenance_alloc_id()?;
-    let new = ReferenceView {
-        root: vm_state.root_alloc(origin_alloc),
-        access,
-    };
+    let origin_root = vm_state.root_alloc(origin_alloc);
     let live = liveness::live_locals_at(
         vm_state.tcx,
         query.caller,
@@ -111,63 +106,58 @@ fn flow_xor_violation<'tcx>(
         let TyKind::Ref(_, pointee, mutability) = body.local_decls[*local].ty.kind_ref() else {
             continue;
         };
-        let existing = ReferenceView {
-            root: vm_state.root_alloc(prov.alloc_id),
-            access: if *mutability == Mutability::Mut {
-                Access::Exclusive
-            } else {
-                Access::Shared
-            },
+        let existing = if *mutability == Mutability::Mut {
+            Access::Exclusive
+        } else {
+            Access::Shared
         };
-        let live_size = std::cell::LazyCell::new(|| {
-            reference_byte_size(vm_state, body.local_decls[*local].ty, || {
+        // Skip layout and solver queries for pairs that cannot conflict.
+        if origin_root != vm_state.root_alloc(prov.alloc_id)
+            || (access == Access::Shared && existing == Access::Shared)
+        {
+            continue;
+        }
+        let sizes = view_size.as_ref().and_then(|child| {
+            let parent = reference_byte_size(vm_state, body.local_decls[*local].ty, || {
                 vm_state.len_from_value(val)
-            })
+            })?;
+            Some((child, parent))
         });
-        let conflict = Alias::check_borrow(
-            new,
-            existing,
-            BorrowFacts {
-                overlaps: &|| {
-                    view_size
-                        .as_ref()
-                        .zip(live_size.as_ref())
-                        .and_then(|(size, live_size)| {
-                            byte_ranges_may_overlap(
-                                vm_state,
-                                &origin_val.z3_term,
-                                size,
-                                &val.z3_term,
-                                live_size,
-                            )
-                        })
-                },
-                pointee_freeze: &|| {
-                    let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-                    pointee.is_freeze(vm_state.tcx, env)
-                },
-                forwarded,
-                derived_from_live: &|| vm_state.alloc_derives_from(origin_alloc, prov.alloc_id),
-                inactive_parent: &|| {
-                    origin_place.as_local().is_some()
-                        && hazard::inactive_parent_reborrow(
-                            vm_state.tcx,
-                            query.caller,
-                            query.block,
-                            statement,
-                            *local,
-                            origin_local,
-                        )
-                },
-                within_parent: &|| {
-                    let Some((child, parent)) = view_size.as_ref().zip(live_size.as_ref()) else {
-                        return false;
-                    };
-                    let offset = &origin_val.z3_term - &val.z3_term;
-                    vm_state.path_implies(&Bool::and(&[offset.ge(0), (offset + child).le(parent)]))
-                },
-            },
-        );
+        let overlaps = sizes.as_ref().and_then(|(child, parent)| {
+            byte_ranges_may_overlap(vm_state, &origin_val.z3_term, child, &val.z3_term, parent)
+        });
+        if overlaps == Some(false) {
+            continue;
+        }
+        let pointee_freeze = existing == Access::Shared && overlaps == Some(true) && {
+            let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
+            pointee.is_freeze(vm_state.tcx, env)
+        };
+        let relation = if existing == Access::Shared {
+            BorrowRelation::Unknown
+        } else if forwarded || !vm_state.alloc_derives_from(origin_alloc, prov.alloc_id) {
+            // An unchanged raw input predates every local borrow.
+            BorrowRelation::Independent
+        } else if let Some((child, parent)) = sizes
+            && origin_place.as_local().is_some()
+            && hazard::inactive_parent_reborrow(
+                vm_state.tcx,
+                query.caller,
+                query.block,
+                statement,
+                *local,
+                origin_local,
+            )
+            && {
+                let offset = &origin_val.z3_term - &val.z3_term;
+                vm_state.path_implies(&Bool::and(&[offset.ge(0), (offset + child).le(parent)]))
+            }
+        {
+            BorrowRelation::ValidReborrow
+        } else {
+            BorrowRelation::Unknown
+        };
+        let conflict = Alias::check_borrow(access, existing, overlaps, pointee_freeze, relation);
         match conflict {
             AliasResult::NoConflict => continue,
             AliasResult::Unknown => undecided = true,
@@ -179,7 +169,7 @@ fn flow_xor_violation<'tcx>(
                 return Some(VmAliasResult::Failed(format!(
                     "producing {} while a live {} overlaps the same data",
                     label(access),
-                    label(existing.access)
+                    label(existing)
                 )));
             }
         }
@@ -374,24 +364,31 @@ fn check_alias_exclusivity<'tcx>(
                 return VmAliasResult::Unknown;
             };
             let value = vm_state.value_of_operand(source);
-            let accepted = origin_alias_hazard_accepted(vm_state, &value);
-            let is_copy = || {
-                let TyKind::RawPtr(pointee, _) = value.ty.kind_ref() else {
-                    return false;
-                };
-                let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-                vm_state.tcx.type_is_copy_modulo_regions(env, *pointee)
+            // The enclosing contract delegates this source hazard to its caller.
+            if origin_alias_hazard_accepted(vm_state, &value) {
+                return VmAliasResult::Proved;
+            }
+            let is_copy = match value.ty.kind_ref() {
+                TyKind::RawPtr(pointee, _) => {
+                    let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
+                    vm_state.tcx.type_is_copy_modulo_regions(env, *pointee)
+                }
+                _ => false,
             };
-            let effect = std::cell::LazyCell::new(|| read_effect(vm_state, query, source, &value));
-            let result = if matches!(producer, AliasProducer::CopyMemory(_)) {
-                Alias::check_copy(accepted, is_copy)
+            let effect = if !is_copy && matches!(producer, AliasProducer::ReadMemory(_)) {
+                read_effect(vm_state, query, source, &value)
             } else {
-                Alias::check_read(accepted, is_copy, || *effect)
+                ReadEffect::Unknown
+            };
+            let result = if matches!(producer, AliasProducer::CopyMemory(_)) {
+                Alias::check_copy(is_copy)
+            } else {
+                Alias::check_read(is_copy, effect)
             };
             match result {
                 AliasResult::NoConflict => VmAliasResult::Proved,
                 AliasResult::Unknown => VmAliasResult::Unknown,
-                AliasResult::Conflict => VmAliasResult::Failed(match *effect {
+                AliasResult::Conflict => VmAliasResult::Failed(match effect {
                     ReadEffect::BothDropped => "both copies from ptr::read release the same Box",
                     _ => "read API value escapes while the source pointer persists — structural alias hazard",
                 }.into()),
