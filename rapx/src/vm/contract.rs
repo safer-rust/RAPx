@@ -914,7 +914,12 @@ impl<'tcx> VmExecutor<'tcx> {
         Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
     }
 
+    /// The standard library states mathematical bounds, as in the proof of its
+    /// contracts. Other functions write Rust expressions, which can wrap.
     fn eval_validnum_fact(&self, pred: &crate::contract::NumericPredicate<'tcx>) -> Option<Bool> {
+        if crate::def_ids::is_std_api(self.tcx, self.current_def_id()) {
+            return self.eval_predicate_as_bool(pred);
+        }
         let lhs = self.eval_user_numeric_contract_tree(&pred.lhs, None)?;
         let rhs = self.eval_user_numeric_contract_tree(&pred.rhs, None)?;
         Some(crate::solver::numeric::compare(pred.op, &lhs, &rhs))
