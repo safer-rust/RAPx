@@ -7,3 +7,6 @@ version = "0.12.9"
 edition = "2024"
 license = "MPL-2.0"
 authors = ["safer-rust <xuh@fudan.edu.cn>"]
+
+[patch.crates-io]
+safety-tags = { git = "https://github.com/safer-rust/safety-tags.git", rev = "e11fa7594a3038826cd351c745cf116e1a7976c9" }

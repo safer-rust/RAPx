@@ -28,7 +28,9 @@ use crate::vm::state::VmExecutor;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BasicBlock, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{TyCtxt, TyKind};
-use safety_tags::spec::{Access, AccessEvent, AccessKind, Alias, AliasConstraints, AliasFact};
+use safety_tags::spec::{
+    Access, AccessEvent, AccessKind, Alias, AliasCondition, AliasConstraints, AliasFact,
+};
 use std::collections::HashSet;
 use z3::ast::{Ast, Bool, Int};
 
@@ -145,19 +147,19 @@ impl AliasTrace {
 
     pub(crate) fn check(self, vm: &VmExecutor<'_>) -> CheckResult {
         let mut constraints = match self.start {
-            TraceStart::Borrow(view) => Alias::check_accesses(vm, self.facts, view, self.events),
-            TraceStart::Drop => Alias::check_drop(vm, self.events),
+            TraceStart::Borrow(current) => Alias::check_accesses(current, self.facts, self.events),
+            TraceStart::Drop => Alias::check_drop(self.events),
         };
         if self.incomplete {
-            constraints.unknown = Bool::from_bool(true);
+            constraints.unknown = AliasCondition::Constant(true);
         }
         solve(vm, constraints)
     }
 }
 
 pub(super) fn solve(vm: &VmExecutor<'_>, constraints: AliasConstraints<Bool>) -> CheckResult {
-    let violation = constraints.conflict.simplify();
-    let unknown = constraints.unknown.simplify();
+    let violation = constraints.conflict.resolve(Bool::from_bool).simplify();
+    let unknown = constraints.unknown.resolve(Bool::from_bool).simplify();
     if violation.as_bool() == Some(false) && unknown.as_bool() == Some(false) {
         return CheckResult::ProvedByRule;
     }

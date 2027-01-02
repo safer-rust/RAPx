@@ -35,15 +35,16 @@ pub(super) fn explore(
     origin: &FieldOrigin,
     trace: &mut AliasTrace,
 ) {
-    let initial = if public_raw_field(tcx, origin) {
-        AliasFact::Exposed
-    } else {
-        AliasFact::Retained {
-            guard: Bool::from_bool(true),
-            overlaps: Some(Bool::from_bool(true)),
-        }
+    let permission = |access| AliasFact::Independent {
+        access,
+        guard: Bool::from_bool(true),
+        overlaps: Some(Bool::from_bool(true)),
     };
-    trace.facts.push(initial);
+    if public_raw_field(tcx, origin) {
+        trace.facts.push(permission(Access::Exclusive));
+        return;
+    }
+    trace.facts.push(permission(Access::Shared));
     let Some(receiver) = receiver_access(tcx, current, Local::from_usize(1)) else {
         return;
     };
@@ -51,16 +52,16 @@ pub(super) fn explore(
         let Some(other) = receiver_access(tcx, item, local) else {
             return;
         };
+        // A shared receiver prevents a competing exclusive receiver.
+        if receiver == Access::Shared && other == Access::Exclusive {
+            return;
+        }
         let tree = AliasTree::build(tcx, item);
-        let writes = method_writes_self_field(tcx, item, local, origin.field_index, &tree);
-        let exposes = method_exposes_self_field(tcx, item, local, origin.field_index, &tree);
-        if writes || exposes {
-            trace.facts.push(AliasFact::FieldAccess {
-                receiver,
-                other,
-                writes,
-                exposes,
-            });
+        if method_writes_self_field(tcx, item, local, origin.field_index, &tree)
+            || (other == Access::Shared
+                && method_exposes_self_field(tcx, item, local, origin.field_index, &tree))
+        {
+            trace.facts.push(permission(Access::Exclusive));
         }
     };
     for impl_def_id in impls_for_struct(tcx, origin.struct_def_id) {

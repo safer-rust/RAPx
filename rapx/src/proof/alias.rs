@@ -136,15 +136,13 @@ fn collect_borrows<'tcx>(
         });
         let fact = if *mutability == Mutability::Not {
             let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-            AliasFact::Shared {
+            AliasFact::SharedBorrow {
                 overlaps,
                 freeze: pointee.is_freeze(vm_state.tcx, env),
             }
-        } else {
-            let derived =
-                !forwarded && allocations.is_some_and(|(a, b)| vm_state.alloc_derives_from(a, b));
-            let inactive = derived
-                && origin_place.as_local().is_some()
+        } else if !forwarded && allocations.is_some_and(|(a, b)| vm_state.alloc_derives_from(a, b))
+        {
+            let inactive = origin_place.as_local().is_some()
                 && hazard::inactive_parent_reborrow(
                     vm_state.tcx,
                     query.caller,
@@ -157,11 +155,16 @@ fn collect_borrows<'tcx>(
                 let offset = &origin_val.z3_term - &val.z3_term;
                 Bool::and(&[offset.ge(0), (offset + child).le(parent)])
             });
-            AliasFact::Exclusive {
+            AliasFact::Parent {
                 overlaps,
-                derived,
                 inactive,
                 within_parent,
+            }
+        } else {
+            AliasFact::Independent {
+                access: Access::Exclusive,
+                guard: Bool::from_bool(true),
+                overlaps,
             }
         };
         trace.facts.push(fact);
@@ -349,9 +352,9 @@ pub(crate) fn check_alias_vm<'tcx>(
                 read_memory::explore(vm_state, query, source, &value, copy, suffixes, &mut paths);
             }
             let constraints = if copy {
-                Alias::check_copy(vm_state, is_copy, count, paths)
+                Alias::check_copy(is_copy, count, paths)
             } else {
-                Alias::check_read(vm_state, is_copy, paths)
+                Alias::check_read(is_copy, paths)
             };
             hazard::solve(vm_state, constraints)
         }
@@ -509,10 +512,7 @@ fn collect_origin<'tcx>(
         }
         if deref && origin.kind == VmOriginKind::RawPtr && origin.local.as_usize() <= body.arg_count
         {
-            trace.facts.push(AliasFact::RawInput {
-                escapes: Bool::from_bool(!paths.is_empty()),
-                delegated,
-            });
+            trace.incomplete |= !delegated && !paths.is_empty();
             return None;
         }
     }
@@ -556,7 +556,7 @@ fn collect_origin<'tcx>(
     } else if let Some(result) = hazard::private_fn_callsite_delegation(vm, caller, place, kind) {
         return Some(result);
     } else {
-        trace.facts.push(AliasFact::RawReturn);
+        trace.facts.push(AliasFact::Unbacked);
     }
     None
 }

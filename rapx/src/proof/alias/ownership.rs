@@ -62,7 +62,8 @@ pub(super) fn explore<'tcx>(
             let overlaps = id.and_then(|_| {
                 super::references_overlap(vm, (pointer, pointer.ty), (value, value.ty))
             });
-            trace.facts.push(AliasFact::Retained {
+            trace.facts.push(AliasFact::Independent {
+                access: Access::Shared,
                 guard: Bool::or(&guards),
                 overlaps,
             });
