@@ -70,7 +70,7 @@ fn mutation_hazard() {
     unsafe { exposes_bytes(&mut [b'a']) }
 }
 
-#[rapx::requires(any(Size::<T>(0): Option, Trait::<T>(Copy): Option))]
+#[rapx::requires(any(Size::<T>(0): Option, T: Copy: Option))]
 unsafe fn zero_or_copy<T>() {}
 
 struct Empty;

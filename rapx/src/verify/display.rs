@@ -697,6 +697,7 @@ fn emit_property_rows<'tcx>(results: &[&PropertyCheckResult<'tcx>], names: &Repo
                     origin.name.clone()
                 }
                 (Some(_), _) | (_, None) => detailed(),
+                (_, Some(PropertyKind::Trait)) => detailed(),
                 (_, Some(_)) if ambiguous => detailed(),
                 (_, Some(PropertyKind::LoopEntryRangeEq)) => "mem equality".to_string(),
                 (_, Some(PropertyKind::NonOverlapPrefix)) => "NonOverlap".to_string(),

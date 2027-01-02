@@ -111,7 +111,7 @@ pub fn unsound_duplicate_mutable_references(s: &mut [&mut u32]) {
 
 // UNSOUND: a `Clone` type can own memory.
 #[rapx::verify]
-#[rapx::requires(Trait::<T>(Clone))]
+#[rapx::requires(T: Clone)]
 pub unsafe fn unsound_copy_with_clone_contract<T>(s: &mut [T]) {
     if s.len() < 2 {
         return;
