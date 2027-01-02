@@ -29,7 +29,7 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{BasicBlock, Local, Operand, Place, Rvalue, StatementKind, TerminatorKind};
 use rustc_middle::ty::{TyCtxt, TyKind};
 use safety_tags::spec::{
-    Access, AccessEvent, AccessKind, Alias, AliasCondition, AliasConstraints, AliasFact,
+    Access, AccessEvent, AccessKind, Alias, AliasCondition, AliasConstraints, AliasState,
 };
 use std::collections::HashSet;
 use z3::ast::{Ast, Bool, Int};
@@ -100,16 +100,10 @@ impl<'tcx> ViewSite<'tcx> {
     }
 }
 
-enum TraceStart {
-    Borrow(Access),
-    Drop,
-}
-
 /// The initial operation and its later accesses belong to a
 /// single symbolic state, so guards from distinct replays never get mixed.
 pub(crate) struct AliasTrace {
-    start: TraceStart,
-    pub(super) facts: Vec<AliasFact<Bool>>,
+    pub(super) state: AliasState<Bool>,
     pub(super) events: Vec<AccessEvent<Bool>>,
     pub(super) incomplete: bool,
 }
@@ -117,15 +111,14 @@ pub(crate) struct AliasTrace {
 impl AliasTrace {
     pub(super) fn new(borrow: Access) -> Self {
         Self {
-            start: TraceStart::Borrow(borrow),
-            facts: Vec::new(),
-            events: Vec::new(),
+            state: AliasState::default(),
+            events: vec![AccessEvent::Borrow(borrow)],
             incomplete: false,
         }
     }
 
     pub(super) fn record(&mut self, kind: AccessKind, guard: Bool) {
-        self.events.push(AccessEvent {
+        self.events.push(AccessEvent::Access {
             kind,
             guard,
             overlaps: Bool::from_bool(true),
@@ -133,23 +126,17 @@ impl AliasTrace {
     }
 
     pub(crate) fn after_drop(kind: AccessKind) -> Self {
-        Self {
-            start: TraceStart::Drop,
-            facts: Vec::new(),
-            events: vec![AccessEvent {
-                kind,
-                guard: Bool::from_bool(true),
-                overlaps: Bool::from_bool(true),
-            }],
+        let mut trace = Self {
+            state: AliasState::default(),
+            events: vec![AccessEvent::Drop],
             incomplete: false,
-        }
+        };
+        trace.record(kind, Bool::from_bool(true));
+        trace
     }
 
     pub(crate) fn check(self, vm: &VmExecutor<'_>) -> CheckResult {
-        let mut constraints = match self.start {
-            TraceStart::Borrow(current) => Alias::check_accesses(current, self.facts, self.events),
-            TraceStart::Drop => Alias::check_drop(self.events),
-        };
+        let mut constraints = Alias::check(self.state, self.events);
         if self.incomplete {
             constraints.unknown = AliasCondition::Constant(true);
         }
@@ -349,7 +336,7 @@ pub(super) fn explore<'tcx>(
                     {
                         rvalue_any_place_matching(rvalue, &mut |place| {
                             if let Some(overlap) = read_overlap(place) {
-                                trace.events.push(AccessEvent {
+                                trace.events.push(AccessEvent::Access {
                                     kind: AccessKind::Read,
                                     guard: (*guard).clone(),
                                     overlaps: overlap,

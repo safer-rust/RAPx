@@ -11,7 +11,7 @@ use rustc_middle::mir::{
     BasicBlock, LocalDecls, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
 };
 use rustc_middle::ty;
-use safety_tags::spec::{Access, AccessKind, AliasFact};
+use safety_tags::spec::{Access, AccessKind, LiveAlias};
 use std::collections::HashSet;
 use z3::ast::Bool;
 
@@ -62,8 +62,9 @@ pub(super) fn explore<'tcx>(
             let overlaps = id.and_then(|_| {
                 super::references_overlap(vm, (pointer, pointer.ty), (value, value.ty))
             });
-            trace.facts.push(AliasFact::Independent {
+            trace.state.aliases.push(LiveAlias {
                 access: Access::Shared,
+                authorized: Some(Bool::from_bool(false)),
                 guard: Bool::or(&guards),
                 overlaps,
             });

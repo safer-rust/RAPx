@@ -1,7 +1,7 @@
 //! Explore accesses through a raw field backing a returned view.
 use super::AliasTrace;
 use crate::util::fn_info::{free_fns_for_struct, impls_for_struct};
-use safety_tags::spec::{Access, AliasFact};
+use safety_tags::spec::{Access, LiveAlias};
 use z3::ast::Bool;
 
 use super::access::{place_is_raw_access_to_any_origin, terminator_writes_origin};
@@ -35,16 +35,17 @@ pub(super) fn explore(
     origin: &FieldOrigin,
     trace: &mut AliasTrace,
 ) {
-    let permission = |access| AliasFact::Independent {
+    let live = |access| LiveAlias {
         access,
+        authorized: Some(Bool::from_bool(false)),
         guard: Bool::from_bool(true),
         overlaps: Some(Bool::from_bool(true)),
     };
     if public_raw_field(tcx, origin) {
-        trace.facts.push(permission(Access::Exclusive));
+        trace.state.aliases.push(live(Access::Exclusive));
         return;
     }
-    trace.facts.push(permission(Access::Shared));
+    trace.state.aliases.push(live(Access::Shared));
     let Some(receiver) = receiver_access(tcx, current, Local::from_usize(1)) else {
         return;
     };
@@ -61,7 +62,7 @@ pub(super) fn explore(
             || (other == Access::Shared
                 && method_exposes_self_field(tcx, item, local, origin.field_index, &tree))
         {
-            trace.facts.push(permission(Access::Exclusive));
+            trace.state.aliases.push(live(Access::Exclusive));
         }
     };
     for impl_def_id in impls_for_struct(tcx, origin.struct_def_id) {

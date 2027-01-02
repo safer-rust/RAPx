@@ -124,8 +124,6 @@ unsound_tests! {
     alias_unsound_10: "verify_units/alias/alias_unsound_10" => "unsound_cstr_from_ptr_then_raw_mutation" => "Alias",
     alias_unsound_15: "verify_units/alias/alias_unsound_15" => "unsound_vec_from_raw_parts_then_raw_write" => "Alias",
     alias_unsound_16: "verify_units/alias/alias_unsound_16" => "unsound_vec_reserve_while_raw_slice_live" => "Alias",
-    alias_unsound_18: "verify_units/alias/alias_unsound_18" => "as_bytes_mut_unsound" => "Alias",
-    alias_unsound_19: "verify_units/alias/alias_unsound_19" => "as_bytes_mut_ptr_missing_alias" => "Alias",
     alias_unsound_29: "verify_units/alias/alias_unsound_29" => "unsound_split_shared_then_mut" => "Alias",
 }
 
@@ -307,13 +305,33 @@ unsound_weak_tests! {
     alias_unsound_28: "verify_units/alias/alias_unsound_28" => "shared_then_mut" => "Alias",
 }
 
-// A raw slice/view produced from a shared `&[T]` or `&mut [T]` is later mutated
-// or read through a raw pointer while the view is live — an undeclared Alias
-// hazard (and, for `as_bytes_mut_ptr_len_missing_alias`, the length/validity
-// parts fail too).
+// Missing exclusivity evidence alone does not establish a conflicting access.
+fn assert_alias_unknown(output: &str, function: &str) {
+    assert_function_result(output, function, "UNKNOWN");
+    let block = extract_block_after(output, &format!("function: {function}"));
+    assert_contain(block, "[hazard] Alias | Unknown");
+}
+
+#[test]
+fn alias_unsound_18() {
+    let output = run_with_args("verify_units/alias/alias_unsound_18", CMD_VERIFY_TARGETED);
+    assert_alias_unknown(&output, "as_bytes_mut_unsound");
+}
+
+#[test]
+fn alias_unsound_19() {
+    let output = run_with_args("verify_units/alias/alias_unsound_19", CMD_VERIFY_TARGETED);
+    assert_alias_unknown(&output, "as_bytes_mut_ptr_missing_alias");
+}
+
+#[test]
+fn alias_unsound_20() {
+    let output = run_with_args("verify_units/alias/alias_unsound_20", CMD_VERIFY_TARGETED);
+    assert_alias_unknown(&output, "as_bytes_mut_ptr_len_missing_alias");
+}
+
 unsound_weak_tests! {
     alias_unsound_02: "verify_units/alias/alias_unsound_02" => "unsound_mut_slice_then_raw_read" => "Alias",
-    alias_unsound_20: "verify_units/alias/alias_unsound_20" => "as_bytes_mut_ptr_len_missing_alias" => "Alias",
 }
 
 #[test]

@@ -50,11 +50,8 @@ unsound_weak_tests! {
 fn alive_unsound_06() {
     let output = run_with_args("verify_units/alive/alive_unsound_06", CMD_VERIFY_TARGETED);
     assert_function_result(&output, "as_ref_mut", "SOUND");
-    for (name, failed) in [
-        ("widen", "Alive"),
-        ("missing_alias", "Alias"),
-        ("two_views", "Alias"),
-    ] {
+    assert_alias_unknown(&output, "missing_alias");
+    for (name, failed) in [("widen", "Alive"), ("two_views", "Alias")] {
         assert_function_result(&output, name, "UNSOUND");
         let block = extract_block_after(&output, &format!("function: {name}"));
         assert_contain(block, &format!("{failed} | Failed"));

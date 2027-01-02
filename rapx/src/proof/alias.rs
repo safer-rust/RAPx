@@ -30,7 +30,7 @@ use crate::vm::state::{AllocKind, OffsetKind, VmExecutor, VmValue};
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{Local, Mutability, Operand};
 use rustc_middle::ty::{Ty, TyKind};
-use safety_tags::spec::{Access, Alias, AliasFact, Alive};
+use safety_tags::spec::{Access, Alias, Alive, LiveAlias};
 use z3::ast::{Ast, Bool, Int};
 
 fn view_access(kind: HazardKind) -> Access {
@@ -134,12 +134,12 @@ fn collect_borrows<'tcx>(
         let overlaps = sizes.as_ref().map(|(child, parent)| {
             ranges_overlap(vm_state, &origin_val.z3_term, child, &val.z3_term, parent)
         });
-        let fact = if *mutability == Mutability::Not {
+        let mut guard = Bool::from_bool(true);
+        let (access, authorized) = if *mutability == Mutability::Not {
             let env = crate::compat::typing_env_post_analysis(vm_state.tcx, query.caller);
-            AliasFact::SharedBorrow {
-                overlaps,
-                freeze: pointee.is_freeze(vm_state.tcx, env),
-            }
+            // Interior mutability alone does not authorize an exclusive view.
+            let frozen = pointee.is_freeze(vm_state.tcx, env);
+            (Access::Shared, frozen.then(|| Bool::from_bool(false)))
         } else if !forwarded && allocations.is_some_and(|(a, b)| vm_state.alloc_derives_from(a, b))
         {
             let inactive = origin_place.as_local().is_some()
@@ -151,23 +151,22 @@ fn collect_borrows<'tcx>(
                     local,
                     origin_local,
                 );
-            let within_parent = sizes.map(|(child, parent)| {
+            // Containment in an inactive parent is sufficient for a reborrow.
+            // On the remaining paths authorization is still unknown.
+            if let (true, Some((child, parent))) = (inactive, sizes) {
                 let offset = &origin_val.z3_term - &val.z3_term;
-                Bool::and(&[offset.ge(0), (offset + child).le(parent)])
-            });
-            AliasFact::Parent {
-                overlaps,
-                inactive,
-                within_parent,
+                guard = Bool::and(&[offset.ge(0), (offset + child).le(parent)]).not();
             }
+            (Access::Exclusive, None)
         } else {
-            AliasFact::Independent {
-                access: Access::Exclusive,
-                guard: Bool::from_bool(true),
-                overlaps,
-            }
+            (Access::Exclusive, Some(Bool::from_bool(false)))
         };
-        trace.facts.push(fact);
+        trace.state.aliases.push(LiveAlias {
+            access,
+            guard,
+            overlaps,
+            authorized,
+        });
     }
 }
 
@@ -478,11 +477,11 @@ fn collect_origin<'tcx>(
     if let Some(origin) = vm.resolve_origin(value) {
         if matches!(origin.kind, VmOriginKind::SharedRef | VmOriginKind::MutRef) {
             let shared = origin.kind == VmOriginKind::SharedRef;
-            trace.facts.push(AliasFact::Source(if shared {
+            trace.state.inherited_access = Some(if shared {
                 Access::Shared
             } else {
                 Access::Exclusive
-            }));
+            });
             if paths.is_empty() {
                 return None;
             }
@@ -499,7 +498,7 @@ fn collect_origin<'tcx>(
                     return Some(return_lifetime(tcx, caller, &paths, root));
                 }
                 if !shared && source(root) == Some(Access::Shared) {
-                    trace.facts.push(AliasFact::Source(Access::Shared));
+                    trace.state.inherited_access = Some(Access::Shared);
                 }
                 if shared
                     && !delegated
@@ -546,7 +545,7 @@ fn collect_origin<'tcx>(
         && let Some(access) = source(root)
         && (resolved.fields.is_empty() || access == Access::Exclusive)
     {
-        trace.facts.push(AliasFact::Source(access));
+        trace.state.inherited_access = Some(access);
         return Some(return_lifetime(tcx, caller, &paths, root));
     }
     if let Some(origin) = origin::any_struct_field_origin(tcx, caller, resolved)
@@ -556,7 +555,7 @@ fn collect_origin<'tcx>(
     } else if let Some(result) = hazard::private_fn_callsite_delegation(vm, caller, place, kind) {
         return Some(result);
     } else {
-        trace.facts.push(AliasFact::Unbacked);
+        trace.incomplete = true;
     }
     None
 }
